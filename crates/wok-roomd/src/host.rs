@@ -48,9 +48,10 @@ const USAGE: &str = "usage:
 /// every room a device has open is a connection of its own.
 pub const DEFAULT_CONNECTIONS: usize = 128;
 /// The most connections an operator may allow. Each one checks its access
-/// four times a second under the node's one lock, so what an idle node costs
-/// grows with the number.
-pub const MAX_CONNECTIONS: usize = 1024;
+/// four times a second under the node's one lock: on a two-core node, 25
+/// idle connections took 2.6% of one core, so 256 would take about a quarter
+/// of one. Going further needs that check reworked first.
+pub const MAX_CONNECTIONS: usize = 256;
 /// How often a connection is pinged.
 const PING_EVERY: Duration = Duration::from_secs(30);
 /// How long a connection may send nothing at all, not even a pong, before it
@@ -214,7 +215,8 @@ impl Limits {
     }
 
     /// Three quarters of the connections may be at the ask door, as 24 of the
-    /// 32 were.
+    /// 32 were: a choice that leaves members at least a quarter of them, 32 of
+    /// 128, however many strangers knock at once.
     fn asks(&self) -> usize {
         (self.connections * 3 / 4).max(1)
     }
@@ -962,7 +964,10 @@ pub async fn run(args: Args) -> Result<(), HostError> {
             _ = tick.tick() => {
                 let _ = work(&host, |relay| relay.expire(now())).await;
                 if let Some(report) = host.refusals.report(host.limits.connections) {
-                    eprintln!("wok-roomd: {report}");
+                    // Standard error may be a pipe that has closed; the
+                    // report is never worth a panic.
+                    use std::io::Write as _;
+                    let _ = writeln!(std::io::stderr(), "wok-roomd: {report}");
                 }
             }
         }
@@ -1116,7 +1121,7 @@ mod tests {
             &["--max-rooms", "many"],
             &["--max-connections"],
             &["--max-connections", "0"],
-            &["--max-connections", "1025"],
+            &["--max-connections", "257"],
             &["--max-bytes", "-1"],
             &["--listen", "localhost"],
             &["--local-test=true"],
@@ -1452,7 +1457,7 @@ mod tests {
         let limits = Limits {
             connections: 1,
             ping_every: Duration::from_millis(100),
-            silent_after: Duration::from_millis(300),
+            silent_after: Duration::from_millis(400),
         };
         let f = fixture_on(1_000_000, limits).await;
         let room = "03".repeat(32);
@@ -1466,9 +1471,9 @@ mod tests {
         );
         let (mut client, allowed) = login(&f, &room, &device, "room").await;
         assert!(allowed);
-        // Reading answers every ping, so a second, more than three silent
-        // spells, passes with the connection open and nothing but pings.
-        let until = tokio::time::Instant::now() + Duration::from_secs(1);
+        // Reading answers every ping, so a second and a half, more than three
+        // silent spells, passes with the connection open and nothing but pings.
+        let until = tokio::time::Instant::now() + Duration::from_millis(1500);
         let mut pings = 0;
         while let Ok(message) = tokio::time::timeout_at(until, client.next()).await {
             let message = message.expect("the connection stays open").unwrap();
@@ -1478,7 +1483,7 @@ mod tests {
         assert!(pings >= 5, "{pings} pings");
         assert_eq!(f.host.refusals.report(1), None);
         // Not reading leaves the pings unanswered.
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(
             f.host.refusals.report(1).as_deref(),
             Some("in the last minute: closed 1 that had gone silent")

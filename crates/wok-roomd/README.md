@@ -89,7 +89,7 @@ wok-roomd --data ./private/rooms --control ./private/relay.sock \
 | `--max-bytes` | The most all rooms together may store. No default. |
 | `--min-free-bytes` | Free space intake leaves on the volume. No default. |
 | `--max-rooms` | The most rooms at once, 1 to 64. Default 32. |
-| `--max-connections` | The most WebSocket connections at once, 1 to 1,024, of which three quarters may be at the ask door. Default 128. Every room a device has open is a connection of its own. |
+| `--max-connections` | The most WebSocket connections at once, 1 to 256, of which three quarters may be at the ask door, so members keep at least a quarter. Default 128. Every room a device has open is a connection of its own, and each connection checks its access four times a second under the one lock: on a two-core node, 25 idle ones took 2.6% of one core. |
 | `--local-test` | Allow a `ws://` URL, for a test on one machine. The listener stays on loopback. |
 
 The process serves plain `ws://` on loopback. A TLS proxy in front owns the
