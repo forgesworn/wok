@@ -43,8 +43,10 @@ socket. On anything else the binary says so and exits.
   ends the connection within about a quarter of a second.
 - A room's database is named by a salted hash of its id, so the directory
   does not list room ids.
-- It writes no log while it runs, and sends nothing anywhere: no telemetry,
-  no update check, no contact with ForgeSworn.
+- While it runs it writes at most one line a minute to standard error, and
+  only when it turned connections away or closed ones that had gone silent:
+  how many and why, never a key, a room id or an address. It sends nothing
+  anywhere: no telemetry, no update check, no contact with ForgeSworn.
 
 It answers `EVENT`, `REQ` and `CLOSE`. There is no `COUNT`, no negentropy
 and no NIP-11 document.
@@ -65,7 +67,8 @@ can read or write the room itself. Asks are kept apart from room events,
 expire within ten minutes and go when the room is purged.
 
 So the relay stores sealed messages from strangers, briefly, for one named
-recipient in each room. The bounds on that are 24 ask connections at once,
+recipient in each room. The bounds on that are three quarters of
+`--max-connections` at the ask door at once, 96 by default,
 1,024 askers waiting for an answer, and the storage ceiling everything else
 shares.
 
@@ -86,6 +89,7 @@ wok-roomd --data ./private/rooms --control ./private/relay.sock \
 | `--max-bytes` | The most all rooms together may store. No default. |
 | `--min-free-bytes` | Free space intake leaves on the volume. No default. |
 | `--max-rooms` | The most rooms at once, 1 to 64. Default 32. |
+| `--max-connections` | The most WebSocket connections at once, 1 to 256, of which three quarters may be at the ask door, so members keep at least a quarter. Default 128. Every room a device has open is a connection of its own, and each connection checks its access four times a second under the one lock: on a two-core node, 25 idle ones took 2.6% of one core. |
 | `--local-test` | Allow a `ws://` URL, for a test on one machine. The listener stays on loopback. |
 
 The process serves plain `ws://` on loopback. A TLS proxy in front owns the
@@ -149,7 +153,8 @@ so a `sync` is seen whole or not at all.
 
 | | |
 |---|---|
-| Connections | 32 in all, of which at most 24 at the ask door |
+| Connections | `--max-connections` in all, 128 by default, of which three quarters at the ask door |
+| A connection that has gone | pinged every 30 seconds, and closed once it has sent nothing, not even a pong, for 90 |
 | New connections | 60 a minute from one source address |
 | Frames | 120 a minute on a connection, 257 KiB each |
 | Subscriptions | 16 on a connection, up to 8 filters each |

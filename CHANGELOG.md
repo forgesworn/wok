@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- `wok-roomd`: the connection limit is the operator's, `--max-connections`
+  (1 to 256), and is 128 by default where it was a fixed 32. Three quarters
+  may be at the ask door, as 24 of 32 were, a choice that leaves members at
+  least a quarter however many strangers knock. Every room a device has open is a
+  connection of its own, so one node's few people, each with a phone and a
+  desktop, filled 32, and every connection after that was refused with a
+  503 until one closed.
+- `wok-roomd`: a connection is pinged every 30 seconds and closed once it
+  has sent nothing, not even a pong, for 90. A phone that changed network
+  left its old connections holding their slots until the proxy in front gave
+  up on them, ten minutes or more later.
+- `wok-roomd`: it writes a line to standard error, at most once a minute
+  and only when it turned connections away or closed silent ones: how many
+  and why, with no key, room id or address. It wrote nothing while it ran,
+  so a full node refused connections without a trace.
+
 ## 0.8.2 - 2026-11-26
 
 Two fixes to `wok-roomd`'s delivery, of history and live events. Nothing
