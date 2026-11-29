@@ -23,7 +23,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     process::ExitCode,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
@@ -37,7 +40,22 @@ use wok_store::{PutOutcome, relay::MAX_RELAY_FRAME_BYTES};
 const USAGE: &str = "usage:
   wok-roomd --data <dir> --control <socket> --url <wss://host/events>
             --max-bytes <bytes> --min-free-bytes <bytes>
-            [--listen <127.0.0.1:3745>] [--max-rooms <32>] [--local-test]";
+            [--listen <127.0.0.1:3745>] [--max-rooms <32>]
+            [--max-connections <128>] [--local-test]";
+
+/// Connections at once when the operator names no number: four times the 32
+/// there were, which one node's few people and their devices filled, since
+/// every room a device has open is a connection of its own.
+pub const DEFAULT_CONNECTIONS: usize = 128;
+/// The most connections an operator may allow. Each one checks its access
+/// four times a second under the node's one lock, so what an idle node costs
+/// grows with the number.
+pub const MAX_CONNECTIONS: usize = 1024;
+/// How often a connection is pinged.
+const PING_EVERY: Duration = Duration::from_secs(30);
+/// How long a connection may send nothing at all, not even a pong, before it
+/// is taken to have gone and is closed: three pings.
+const SILENT_AFTER: Duration = Duration::from_secs(90);
 
 /// The command line. Every limit on storage is the operator's to state, so
 /// the two byte counts have no default.
@@ -57,6 +75,9 @@ pub struct Args {
     pub min_free_bytes: u64,
     /// The most rooms open at once.
     pub max_rooms: usize,
+    /// The most WebSocket connections at once, 1 to [`MAX_CONNECTIONS`], of
+    /// which three quarters may be at the ask door.
+    pub max_connections: usize,
     /// Allow a `ws://` URL, for a test on one machine.
     pub local_test: bool,
 }
@@ -89,6 +110,7 @@ impl Args {
                 "--max-bytes",
                 "--min-free-bytes",
                 "--max-rooms",
+                "--max-connections",
             ]
             .into_iter()
             .find(|known| *known == name) else {
@@ -124,6 +146,11 @@ impl Args {
                 })
                 .transpose()
         }
+        let max_connections =
+            parsed(&mut values, "--max-connections")?.unwrap_or(DEFAULT_CONNECTIONS);
+        if !(1..=MAX_CONNECTIONS).contains(&max_connections) {
+            return Err(format!("--max-connections must be 1 to {MAX_CONNECTIONS}"));
+        }
         Ok(Self {
             data,
             control,
@@ -134,6 +161,7 @@ impl Args {
             min_free_bytes: parsed(&mut values, "--min-free-bytes")?
                 .ok_or("--min-free-bytes is required")?,
             max_rooms: parsed(&mut values, "--max-rooms")?.unwrap_or(32),
+            max_connections,
             local_test,
         })
     }
@@ -163,11 +191,85 @@ struct Host {
     slots: Arc<Semaphore>,
     asks: Arc<Semaphore>,
     rates: Arc<Mutex<HashMap<IpAddr, (Instant, u32)>>>,
+    limits: Limits,
+    refusals: Arc<Refusals>,
+}
+
+/// What the host allows at once, and how soon it lets a vanished connection
+/// go.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    connections: usize,
+    ping_every: Duration,
+    silent_after: Duration,
+}
+
+impl Limits {
+    fn new(connections: usize) -> Self {
+        Self {
+            connections,
+            ping_every: PING_EVERY,
+            silent_after: SILENT_AFTER,
+        }
+    }
+
+    /// Three quarters of the connections may be at the ask door, as 24 of the
+    /// 32 were.
+    fn asks(&self) -> usize {
+        (self.connections * 3 / 4).max(1)
+    }
+}
+
+/// Connections turned away or closed since the last report. Counts only:
+/// never a key, a room or an address.
+#[derive(Default)]
+struct Refusals {
+    /// Every connection slot was in use.
+    full: AtomicU64,
+    /// Over 60 new connections a minute from one source address.
+    fast: AtomicU64,
+    /// The ask door was full.
+    asks: AtomicU64,
+    /// Sent nothing, not even a pong, for too long.
+    silent: AtomicU64,
+}
+
+impl Refusals {
+    /// One line on what was counted since the last call, which starts the
+    /// counts again, or nothing when nothing was.
+    fn report(&self, connections: usize) -> Option<String> {
+        let take = |count: &AtomicU64| count.swap(0, Ordering::Relaxed);
+        let (full, fast, asks, silent) = (
+            take(&self.full),
+            take(&self.fast),
+            take(&self.asks),
+            take(&self.silent),
+        );
+        let mut parts = Vec::new();
+        if full > 0 {
+            parts.push(format!(
+                "turned away {full} with all {connections} connections in use"
+            ));
+        }
+        if fast > 0 {
+            parts.push(format!(
+                "turned away {fast} over the 60 new connections a minute one address may open"
+            ));
+        }
+        if asks > 0 {
+            parts.push(format!("turned away {asks} at a full ask door"));
+        }
+        if silent > 0 {
+            parts.push(format!("closed {silent} that had gone silent"));
+        }
+        (!parts.is_empty()).then(|| format!("in the last minute: {}", parts.join("; ")))
+    }
 }
 
 impl Host {
-    /// 32 connections in all, of which at most 24 may be on the ask door.
-    fn new(relay: RoomRelay, url: Arc<str>) -> Self {
+    /// `limits.connections` connections in all, of which at most three
+    /// quarters may be on the ask door.
+    fn new(relay: RoomRelay, url: Arc<str>, limits: Limits) -> Self {
         let (live, _) = broadcast::channel(128);
         let (changes, _) = watch::channel(0);
         Self {
@@ -175,9 +277,11 @@ impl Host {
             url,
             live,
             changes,
-            slots: Arc::new(Semaphore::new(32)),
-            asks: Arc::new(Semaphore::new(24)),
+            slots: Arc::new(Semaphore::new(limits.connections)),
+            asks: Arc::new(Semaphore::new(limits.asks())),
             rates: Arc::new(Mutex::new(HashMap::new())),
+            limits,
+            refusals: Arc::default(),
         }
     }
 
@@ -327,15 +431,15 @@ async fn upgrade(
         }
         let entry = rates.entry(ip).or_insert((Instant::now(), 0));
         if entry.1 >= 60 {
+            host.refusals.fast.fetch_add(1, Ordering::Relaxed);
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         entry.1 += 1;
     }
-    let permit = host
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let Ok(permit) = host.slots.clone().try_acquire_owned() else {
+        host.refusals.full.fetch_add(1, Ordering::Relaxed);
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
     Ok(ws
         .max_message_size(MAX_RELAY_FRAME_BYTES)
         .max_frame_size(MAX_RELAY_FRAME_BYTES)
@@ -414,6 +518,7 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
         match host.asks.clone().try_acquire_owned() {
             Ok(p) => Some(p),
             Err(_) => {
+                host.refusals.asks.fetch_add(1, Ordering::Relaxed);
                 let _ = send(&mut socket, json!(["OK", id, false, "ask door is full"])).await;
                 return;
             }
@@ -430,6 +535,15 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut window = Instant::now();
     let mut frames = 0u32;
+    // A connection is pinged, and one that sends nothing, not even a pong,
+    // for `silent_after` has gone: a phone that changed network leaves one
+    // behind, which would otherwise hold its slot until the proxy gave up.
+    let mut ping = tokio::time::interval_at(
+        tokio::time::Instant::now() + host.limits.ping_every,
+        host.limits.ping_every,
+    );
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut heard = Instant::now();
     'session: loop {
         // In this order. An ended access is noticed before anything else.
         // What is queued live is sent before the next frame is read, so a
@@ -447,6 +561,19 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                 if !authorised(&host, &access).await {
                     let _ = send(&mut socket, json!(["NOTICE", "node access ended"])).await;
                     break;
+                }
+            }
+            _ = ping.tick() => {
+                if heard.elapsed() >= host.limits.silent_after {
+                    host.refusals.silent.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                let sent = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    socket.send(Message::Ping(Default::default())),
+                );
+                if !sent.await.is_ok_and(|sent| sent.is_ok()) {
+                    return;
                 }
             }
             received = live.recv() => {
@@ -501,6 +628,7 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                 let Some(Ok(message)) = incoming else {
                     break;
                 };
+                heard = Instant::now();
                 // 120 frames a minute, whatever they are.
                 if window.elapsed() >= Duration::from_secs(60) {
                     window = Instant::now();
@@ -737,7 +865,9 @@ async fn control(mut stream: UnixStream, host: Host) {
     .await;
 }
 
-/// Serve until SIGINT or SIGTERM. Nothing is logged while it runs.
+/// Serve until SIGINT or SIGTERM. While it runs it writes at most one line a
+/// minute to standard error, and only when connections were turned away or
+/// closed for going silent: counts, never a key, a room or an address.
 pub async fn run(args: Args) -> Result<(), HostError> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     let url = url::Url::parse(&args.url)?;
@@ -795,7 +925,7 @@ pub async fn run(args: Args) -> Result<(), HostError> {
     }
     let control_listener = UnixListener::bind(&args.control)?;
     std::fs::set_permissions(&args.control, std::fs::Permissions::from_mode(0o600))?;
-    let host = Host::new(core, args.url.into());
+    let host = Host::new(core, args.url.into(), Limits::new(args.max_connections));
     let local = host.clone();
     let controls = Arc::new(Semaphore::new(8));
     let control_task = tokio::spawn(async move {
@@ -831,6 +961,9 @@ pub async fn run(args: Args) -> Result<(), HostError> {
             },
             _ = tick.tick() => {
                 let _ = work(&host, |relay| relay.expire(now())).await;
+                if let Some(report) = host.refusals.report(host.limits.connections) {
+                    eprintln!("wok-roomd: {report}");
+                }
             }
         }
     }
@@ -919,6 +1052,8 @@ mod tests {
             "268435456",
             "--max-rooms",
             "16",
+            "--max-connections",
+            "64",
         ])
         .unwrap();
         assert_eq!(
@@ -931,13 +1066,14 @@ mod tests {
                 max_bytes: 1_073_741_824,
                 min_free_bytes: 268_435_456,
                 max_rooms: 16,
+                max_connections: 64,
                 local_test: false,
             }
         );
     }
 
     #[test]
-    fn the_listener_and_room_count_have_defaults_and_the_byte_limits_do_not() {
+    fn the_listener_room_and_connection_counts_have_defaults_and_the_byte_limits_do_not() {
         let required = [
             "--data=rooms",
             "--control=private/relay.sock",
@@ -948,6 +1084,7 @@ mod tests {
         let args = arguments(&[&required[..], &["--local-test"][..]].concat()).unwrap();
         assert_eq!(args.listen, "127.0.0.1:3745".parse().unwrap());
         assert_eq!(args.max_rooms, 32);
+        assert_eq!(args.max_connections, DEFAULT_CONNECTIONS);
         assert!(args.local_test);
         for missing in 0..required.len() {
             let mut list = required.to_vec();
@@ -977,6 +1114,9 @@ mod tests {
             &["--data", "elsewhere"],
             &["--max-rooms"],
             &["--max-rooms", "many"],
+            &["--max-connections"],
+            &["--max-connections", "0"],
+            &["--max-connections", "1025"],
             &["--max-bytes", "-1"],
             &["--listen", "localhost"],
             &["--local-test=true"],
@@ -1005,11 +1145,14 @@ mod tests {
         fixture_holding(1_000_000).await
     }
     async fn fixture_holding(max_bytes: u64) -> Fixture {
+        fixture_on(max_bytes, Limits::new(DEFAULT_CONNECTIONS)).await
+    }
+    async fn fixture_on(max_bytes: u64, limits: Limits) -> Fixture {
         let temp = TempDir::new().unwrap();
         let relay = RoomRelay::open(temp.path(), max_bytes, 0, 4).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let host = Host::new(relay, format!("ws://{address}/events").into());
+        let host = Host::new(relay, format!("ws://{address}/events").into(), limits);
         let router = host.router();
         let server = tokio::spawn(async move {
             axum::serve(
@@ -1037,7 +1180,10 @@ mod tests {
         }
     }
     async fn command(f: &Fixture, value: Value) -> Value {
-        let mut stream = UnixStream::connect(&f.socket).await.unwrap();
+        command_at(&f.socket, value).await
+    }
+    async fn command_at(socket: &std::path::Path, value: Value) -> Value {
+        let mut stream = UnixStream::connect(socket).await.unwrap();
         stream
             .write_all(value.to_string().as_bytes())
             .await
@@ -1055,17 +1201,40 @@ mod tests {
             .unwrap()
     }
     async fn receive(client: &mut Client) -> Value {
-        let message = tokio::time::timeout(Duration::from_secs(3), client.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        serde_json::from_str(message.to_text().unwrap()).unwrap()
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(3), client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            // The client library answers the relay's pings itself.
+            if !message.is_ping() && !message.is_pong() {
+                return serde_json::from_str(message.to_text().unwrap()).unwrap();
+            }
+        }
     }
     async fn login(f: &Fixture, room: &str, keys: &Keys, mode: &str) -> (Client, bool) {
-        let (mut client, _) = connect_async(format!("ws://{}/events", f.address))
-            .await
+        login_from(f, room, keys, mode, None).await
+    }
+    /// `from` stands in for the address a proxy would name, so that a test
+    /// with many connections is not held to one address's 60 a minute.
+    async fn login_from(
+        f: &Fixture,
+        room: &str,
+        keys: &Keys,
+        mode: &str,
+        from: Option<&str>,
+    ) -> (Client, bool) {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://{}/events", f.address)
+            .into_client_request()
             .unwrap();
+        if let Some(from) = from {
+            request
+                .headers_mut()
+                .insert("x-forwarded-for", from.parse().unwrap());
+        }
+        let (mut client, _) = connect_async(request).await.unwrap();
         let challenge = receive(&mut client).await;
         let event = signed(
             keys,
@@ -1241,6 +1410,83 @@ mod tests {
 
     /// Every frame a connection reads until it has `events` live events
     /// and `oks` OKs, or the first frame that is neither.
+    /// The connection limit is the operator's. At it, the next connection is
+    /// refused before any AUTH and counted without its address, and the slot
+    /// comes back when a connection goes.
+    #[tokio::test]
+    async fn a_full_relay_refuses_the_next_connection_and_counts_it() {
+        let f = fixture_on(1_000_000, Limits::new(2)).await;
+        let url = format!("ws://{}/events", f.address);
+        let (mut first, _) = connect_async(url.as_str()).await.unwrap();
+        let (mut second, _) = connect_async(url.as_str()).await.unwrap();
+        assert_eq!(receive(&mut first).await[0], "AUTH");
+        assert_eq!(receive(&mut second).await[0], "AUTH");
+        match connect_async(url.as_str()).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE)
+            }
+            other => panic!("a third connection was not refused: {other:?}"),
+        }
+        assert_eq!(
+            f.host.refusals.report(2).as_deref(),
+            Some("in the last minute: turned away 1 with all 2 connections in use")
+        );
+        assert_eq!(f.host.refusals.report(2), None);
+        drop(first);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while let Err(error) = connect_async(url.as_str()).await {
+            assert!(
+                Instant::now() < deadline,
+                "the slot did not come back: {error:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(second);
+    }
+
+    /// A connection is pinged. One that answers stays open however quiet its
+    /// room; one that stops answering, as a phone that changed network
+    /// leaves its old ones, is closed and counted, and its slot is free.
+    #[tokio::test]
+    async fn a_connection_that_stops_answering_pings_is_closed_and_frees_its_slot() {
+        let limits = Limits {
+            connections: 1,
+            ping_every: Duration::from_millis(100),
+            silent_after: Duration::from_millis(300),
+        };
+        let f = fixture_on(1_000_000, limits).await;
+        let room = "03".repeat(32);
+        let inviter = Keys::generate();
+        let device = Keys::generate();
+        let rooms = json!([{"room":room,"inviter":inviter.public_key().to_hex(),"ends":null}]);
+        let grants = json!([{"room":room,"device":device.public_key().to_hex(),"expires":now()+3600,"read":true,"write":true}]);
+        assert_eq!(
+            command(&f, json!({"op":"sync","v":1,"rooms":rooms,"grants":grants})).await["ok"],
+            true
+        );
+        let (mut client, allowed) = login(&f, &room, &device, "room").await;
+        assert!(allowed);
+        // Reading answers every ping, so a second, more than three silent
+        // spells, passes with the connection open and nothing but pings.
+        let until = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut pings = 0;
+        while let Ok(message) = tokio::time::timeout_at(until, client.next()).await {
+            let message = message.expect("the connection stays open").unwrap();
+            assert!(message.is_ping(), "{message:?}");
+            pings += 1;
+        }
+        assert!(pings >= 5, "{pings} pings");
+        assert_eq!(f.host.refusals.report(1), None);
+        // Not reading leaves the pings unanswered.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(
+            f.host.refusals.report(1).as_deref(),
+            Some("in the last minute: closed 1 that had gone silent")
+        );
+        let (_again, allowed) = login(&f, &room, &device, "room").await;
+        assert!(allowed, "the slot was not freed");
+    }
+
     async fn read_burst(
         client: &mut futures_util::stream::SplitStream<Client>,
         events: usize,
@@ -1250,6 +1496,7 @@ mod tests {
         let mut answered = 0;
         while ids.len() < events || answered < oks {
             let message = match tokio::time::timeout(Duration::from_secs(5), client.next()).await {
+                Ok(Some(Ok(message))) if message.is_ping() || message.is_pong() => continue,
                 Ok(Some(Ok(message))) => message,
                 other => {
                     return Err(format!(
@@ -1280,15 +1527,35 @@ mod tests {
     /// whole and in one order, on a connection that stays open.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_burst_from_several_devices_reaches_every_prompt_reader_whole() {
-        const READERS: usize = 8;
-        const PUBLISHERS: usize = 4;
+        burst(8, 4).await;
+    }
+
+    /// The same burst with every one of the default connections in use, on
+    /// the runtime the binary builds: two workers and two blocking threads,
+    /// which the clients share here. A load check rather than a unit test, so
+    /// it runs only when asked for:
+    /// `cargo test -p wok-roomd --release -- --ignored`.
+    #[test]
+    #[ignore = "load check; run with --ignored"]
+    fn a_burst_reaches_every_reader_with_every_default_connection_in_use() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(burst(DEFAULT_CONNECTIONS - 4, 4));
+    }
+
+    async fn burst(readers: usize, publishers: usize) {
         // 110 events and the REQ: under 120 frames a minute.
         const EACH: usize = 110;
-        const TOTAL: usize = PUBLISHERS * EACH;
-        let f = fixture_holding(16_000_000).await;
+        let total = publishers * EACH;
+        let started = Instant::now();
+        let f = fixture_holding(64_000_000).await;
         let room = "02".repeat(32);
         let inviter = Keys::generate();
-        let devices: Vec<Keys> = (0..READERS + PUBLISHERS)
+        let devices: Vec<Keys> = (0..readers + publishers)
             .map(|_| Keys::generate())
             .collect();
         let rooms = json!([{"room":room,"inviter":inviter.public_key().to_hex(),"ends":null}]);
@@ -1302,7 +1569,8 @@ mod tests {
         );
         let mut clients = Vec::new();
         for (n, keys) in devices.iter().enumerate() {
-            let (mut client, allowed) = login(&f, &room, keys, "room").await;
+            let from = format!("10.0.{}.{}", n / 250, n % 250 + 1);
+            let (mut client, allowed) = login_from(&f, &room, keys, "room", Some(&from)).await;
             assert!(allowed);
             client
                 .send(ClientMessage::Text(
@@ -1312,7 +1580,7 @@ mod tests {
                 .unwrap();
             assert_eq!(receive(&mut client).await[0], "EOSE");
             // Signed before the burst, so signing does not pace it.
-            let events: Vec<Event> = if n < READERS {
+            let events: Vec<Event> = if n < readers {
                 Vec::new()
             } else {
                 (0..EACH)
@@ -1328,11 +1596,18 @@ mod tests {
             };
             clients.push((client, events));
         }
-        // A fresh lease, so the node's 15 seconds cover only the burst.
-        assert_eq!(
-            command(&f, json!({"op":"sync","v":1,"rooms":rooms,"grants":grants})).await["ok"],
-            true
-        );
+        // A fresh lease, so the node's 15 seconds cover only the burst, and
+        // renewed every five seconds as a supervisor does, for a long one.
+        let sync = json!({"op":"sync","v":1,"rooms":rooms,"grants":grants});
+        assert_eq!(command(&f, sync.clone()).await["ok"], true);
+        let socket = f.socket.clone();
+        let renewal = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                command_at(&socket, sync.clone()).await;
+            }
+        });
+        let connected = started.elapsed();
         let mut sent = HashSet::new();
         for (_, events) in &clients {
             sent.extend(events.iter().map(|e| e.id.to_hex()));
@@ -1353,7 +1628,7 @@ mod tests {
                         }
                         sink
                     });
-                    let read = read_burst(&mut stream, TOTAL, oks).await;
+                    let read = read_burst(&mut stream, total, oks).await;
                     let _ = writer.await;
                     read
                 })
@@ -1361,9 +1636,15 @@ mod tests {
             .collect();
         let mut outcomes = Vec::new();
         for (n, task) in tasks.into_iter().enumerate() {
-            let role = if n < READERS { "reader" } else { "publisher" };
+            let role = if n < readers { "reader" } else { "publisher" };
             outcomes.push((role, task.await.unwrap()));
         }
+        renewal.abort();
+        eprintln!(
+            "{} connections: logged in after {connected:?}, burst of {total} read by all after {:?}",
+            readers + publishers,
+            started.elapsed() - connected
+        );
         let failures: Vec<_> = outcomes
             .iter()
             .filter_map(|(role, outcome)| outcome.as_ref().err().map(|e| format!("{role}: {e}")))
