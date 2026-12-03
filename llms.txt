@@ -2,6 +2,8 @@
 
 > Rust Nostr relay components and a standalone members-only relay daemon for self-hosted groups.
 
+Needs: Rust 1.89+ and a machine you run. A LAN or the internet, as the operator chooses, for WebSocket clients. Nostr keys for NIP-42 auth. No money.
+
 ## Documentation
 
 - [Rust components and daemon](https://github.com/forgesworn/wok/blob/main/README.md): Storage, websocket handling, installation and operator setup.

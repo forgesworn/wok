@@ -4,6 +4,8 @@ Wok is a Nostr relay core in Rust. It is being moved out of the Bothy node,
 where it was built as Bothy's event shelter, so that other applications can
 run the same relay.
 
+**Needs:** Rust 1.89+ and a machine you run. A LAN or the internet, as the operator chooses, for WebSocket clients. Nostr keys for NIP-42 auth. No money.
+
 The `wok-store` crate holds the storage half and, since 0.3.0, the session
 engine that serves clients from it.
 
