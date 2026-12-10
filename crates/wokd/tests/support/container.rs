@@ -81,6 +81,20 @@ impl Deployment {
         self::command(&command)
     }
 
+    /// Run `wokd probe` inside the running relay's container, as its health
+    /// check does: the image has no shell, so this is the binary itself.
+    fn probe(&self) -> Output {
+        let name = self.containers.last().unwrap();
+        command(&[
+            "exec",
+            name,
+            "/usr/local/bin/wokd",
+            "probe",
+            "--config",
+            "/etc/wokd/wokd.toml",
+        ])
+    }
+
     fn stop(&self) {
         let name = self.containers.last().unwrap();
         docker(&["stop", "--timeout", "10", name]);
@@ -223,6 +237,8 @@ async fn packaged_relay_preserves_member_events() {
 
     let url = deploy.start(&image);
     let mut socket = member(&url, &keeper).await;
+    let probe = deploy.probe();
+    assert!(probe.status.success(), "the health check passes: {probe:?}");
     // The new container has the same data volume and no writes from this client.
     assert_eq!(query(&mut socket, filter.clone()).await.unwrap(), [stored]);
     let reply = publish(&mut socket, &active).await;

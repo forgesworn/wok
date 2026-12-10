@@ -809,6 +809,58 @@ impl Drop for Daemon {
     }
 }
 
+/// `wokd probe`, a container's health check: it passes while the relay
+/// listens, fails before and after, and never makes or locks the store.
+#[cfg(unix)]
+#[test]
+fn the_probe_passes_only_while_the_relay_listens_and_leaves_the_store_alone() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let path = tmp.path().join("wokd.toml");
+    let alice = Keys::generate();
+    let port = free_port();
+    let url = format!("ws://127.0.0.1:{port}{PATH}");
+    // An unspecified address, as a container's relay has: the probe tries
+    // loopback.
+    let text = config_text(&data, &[&alice], &url, "");
+    std::fs::write(&path, format!("listen = \"0.0.0.0:{port}\"\n{text}")).unwrap();
+    let probe = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_wokd"))
+            .arg("probe")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let config = path.to_str().unwrap();
+
+    let before = probe(&["--config", config]);
+    assert_eq!(before.status.code(), Some(1), "{before:?}");
+    assert!(!data.exists(), "the probe made no data directory");
+
+    let daemon = Daemon::start(&path);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async { drop(member_once_listening(&url, &alice).await) });
+    // The relay holds the data directory's lock all the while.
+    let during = probe(&["--config", config]);
+    assert!(during.status.success(), "{during:?}");
+    daemon.stop();
+
+    let after = probe(&["--config", config]);
+    assert_eq!(after.status.code(), Some(1), "{after:?}");
+    // A health check reserves 2, so a wrong command line or file is 1 too.
+    for args in [
+        &[][..],
+        &["--config"],
+        &["--config", "/nonexistent/wokd.toml"],
+    ] {
+        let wrong = probe(args);
+        assert_eq!(wrong.status.code(), Some(1), "{args:?}: {wrong:?}");
+    }
+}
+
 /// A port nothing listens on, for a configuration's `listen`.
 #[cfg(unix)]
 fn free_port() -> u16 {
