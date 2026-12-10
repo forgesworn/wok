@@ -86,7 +86,8 @@ loopback or a deliberately isolated network.
 For a health check, `wokd probe --config <file>` exits 0 when the relay that
 file configures accepts a connection within five seconds, on loopback if its
 `listen` address is unspecified, and 1 otherwise. It reads the file and
-nothing else, so it runs beside the relay, and it needs no shell:
+nothing else, so it runs beside the relay, and it needs no shell. It is newer
+than 0.8.3: until the next release, only images built from `main` have it.
 
 ```yaml
 healthcheck:
