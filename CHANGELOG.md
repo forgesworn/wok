@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `wokd probe --config <file>`: exits 0 when the relay that file configures
+  accepts a connection, and 1 otherwise, for a container's health check. The
+  image has no shell, so a check that ran one could not pass. The probe
+  reads the file and nothing else: it never opens the store or takes its
+  lock.
 - `wok-roomd`: the connection limit is the operator's, `--max-connections`
   (1 to 256), and is 128 by default where it was a fixed 32. Three quarters
   may be at the ask door, as 24 of 32 were, a choice that leaves members at
