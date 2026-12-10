@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.8.3 - 2026-12-10
+
+A security fix and nothing else: `serde_json` moves from 1.0.151 to
+1.0.157. The store schema (version 5), the file format and the wire
+protocol are as in 0.8.2. The changes on `main` since 0.8.2, `wok-roomd`'s
+connection limit and pings, are not in this release.
+
+- `wok-roomd` and `wokd` parse a client's frames as JSON values, and
+  `wok-store` turns on `serde_json`'s `raw_value` feature. With both, one
+  crafted frame, sent before AUTH, overflowed the stack and aborted the
+  process
+  ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)).
+  The published 0.8.2 `wok-roomd` and `wokd` image (Linux arm64) each
+  aborted on one such frame; this release's builds of both refused it and
+  stayed up. Replace 0.8.2's `wok-roomd`, and any `wokd` image of 0.8.2 or
+  earlier.
+- The same update fixes
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html)
+  (deserialising a `RawValue` from a map skipped its JSON validation) and
+  [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html)
+  (a `bool` map key could give an error message that was not UTF-8).
+
 ## 0.8.2 - 2026-11-26
 
 Two fixes to `wok-roomd`'s delivery, of history and live events. Nothing
