@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `THIRD_PARTY_LICENSES.txt` collects the licence notices of the crates that
+  ship in `wok-roomd` and `wokd`, for binary distributions. Regenerate it with
+  `python3 scripts/licences.py`; `scripts/check` and CI fail when it no longer
+  matches `Cargo.lock`.
 - `wokd probe --config <file>`: exits 0 when the relay that file configures
   accepts a connection, and 1 otherwise, for a container's health check. The
   image has no shell, so a check that ran one could not pass. The probe

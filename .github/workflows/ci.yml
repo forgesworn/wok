@@ -29,6 +29,9 @@ jobs:
       - name: Run the external embedding examples
         shell: bash
         run: bash scripts/check-embedding
+      - name: Check third-party licence notices
+        shell: bash
+        run: python3 scripts/licences.py --check
 
   audit:
     name: Dependency audit
