@@ -95,15 +95,15 @@ for package in sorted(packages.values(), key=lambda p: (p["name"], p["version"])
         sections.append("\nPublic domain dedication (CC0-1.0); the crate ships no licence file.\n"
                         "https://creativecommons.org/publicdomain/zero/1.0/legalcode\n")
     for path in sorted(files, key=lambda p: (str(p.relative_to(base)))):
-        sections.append(f"\n--- {path.relative_to(base).as_posix()} ---\n" + path.read_text(errors="replace"))
+        sections.append(f"\n--- {path.relative_to(base).as_posix()} ---\n" + path.read_text(encoding="utf-8", errors="replace"))
 if missing:
     sys.exit("missing licence files for: " + ", ".join(missing))
 text = "\n".join(line.rstrip() for line in "\n".join(sections).splitlines()).rstrip() + "\n"
 
 if "--check" in sys.argv[1:]:
-    if not output.is_file() or output.read_text() != text:
+    if not output.is_file() or output.read_text(encoding="utf-8") != text:
         sys.exit("THIRD_PARTY_LICENSES.txt is stale: run python3 scripts/licences.py and commit it")
     print(f"THIRD_PARTY_LICENSES.txt is current ({count} dependency notices)")
 else:
-    output.write_text(text)
+    output.write_text(text, encoding="utf-8", newline="\n")
     print(f"Collected {count} dependency notices")

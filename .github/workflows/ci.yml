@@ -29,8 +29,9 @@ jobs:
       - name: Run the external embedding examples
         shell: bash
         run: bash scripts/check-embedding
+      # The notices cover every platform from one Cargo.lock, so one runner checks them.
       - name: Check third-party licence notices
-        shell: bash
+        if: runner.os == 'Linux'
         run: python3 scripts/licences.py --check
 
   audit:
