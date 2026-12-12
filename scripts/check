@@ -17,3 +17,6 @@ cargo doc --workspace --no-deps
 
 echo "== embedding =="
 bash scripts/check-embedding
+
+echo "== licences =="
+python3 scripts/licences.py --check
