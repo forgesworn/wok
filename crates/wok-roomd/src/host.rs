@@ -50,10 +50,10 @@ const USAGE: &str = "usage:
 /// there were, which one node's few people and their devices filled, since
 /// every room a device has open is a connection of its own.
 pub const DEFAULT_CONNECTIONS: usize = 128;
-/// The most connections an operator may allow. Each one checks its access
-/// four times a second under the node's one lock: on a two-core node, 25
-/// idle connections took 2.6% of one core, so 256 would take about a quarter
-/// of one. Going further needs that check reworked first.
+/// The most connections covered by the four-room delivery test. Each
+/// connection rechecks its grant four times a second under the shared
+/// supervisor snapshot. Measure idle and burst load on the intended node
+/// before raising the default.
 pub const MAX_CONNECTIONS: usize = 256;
 /// How often a connection is pinged.
 const PING_EVERY: Duration = Duration::from_secs(30);

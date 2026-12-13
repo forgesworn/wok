@@ -31,10 +31,13 @@ socket. On anything else the binary says so and exits.
   room.
 - **The ask door** is for a key that has not been admitted. See the next
   section for exactly what it allows.
-- Every event written must carry one NIP-40 `expiration`, still in the
-  future: no later than the room's end if it has one, and otherwise at most
-  30 days after the event was created. Ephemeral kinds are delivered to
-  whoever is attached and never stored.
+- New rooms require one future NIP-40 `expiration`, no later than the
+  room's end if it has one, otherwise at most 30 days after event creation.
+  For a keeper-authorised migration the supervisor can mark a room
+  `existing`. Its member door accepts the original signed retention policy,
+  including a missing expiry. Any supplied expiry must still be valid and
+  respect the room's end. The ask door always requires an expiry.
+  Ephemeral events go to matching live subscriptions and are never stored.
 - History and live delivery check the allowlist again: a page of history
   when the node reads it, live events when the connection matches what has
   queued for it, up to 64 at a time. While either is written, any change
@@ -89,7 +92,7 @@ wok-roomd --data ./private/rooms --control ./private/relay.sock \
 | `--max-bytes` | The most all rooms together may store. No default. |
 | `--min-free-bytes` | Free space intake leaves on the volume. No default. |
 | `--max-rooms` | The most rooms at once, 1 to 64. Default 32. |
-| `--max-connections` | The most WebSocket connections at once, 1 to 256, of which three quarters may be at the ask door, so members keep at least a quarter. Default 128. Every room a device has open is a connection of its own, and each connection checks its access four times a second under the one lock: on a two-core node, 25 idle ones took 2.6% of one core. |
+| `--max-connections` | The most WebSocket connections at once, 1 to 256, of which three quarters may be at the ask door, so members keep at least a quarter. Default 128. Each open room uses one connection per device. Each connection checks its access four times a second against the shared supervisor snapshot. Measure idle and burst load on your node before raising the default. |
 | `--local-test` | Allow a `ws://` URL, for a test on one machine. The listener stays on loopback. |
 
 The process serves plain `ws://` on loopback. A TLS proxy in front owns the

@@ -1185,9 +1185,9 @@ mod tests {
             Err(RoomError::Removed)
         ));
     }
-    /// A connection's live batch is matched under the lock with `delivers`
-    /// and written without a further access check, so `delivers` itself
-    /// must refuse a session whose access has ended.
+    /// The single-filter convenience method checks access itself. The host
+    /// uses scoped subscriptions and checks access before a batch and again
+    /// during delivery on a grant change or after the recheck interval.
     #[test]
     fn a_live_event_is_delivered_only_while_the_session_is_still_authorised() {
         let temp = TempDir::new().unwrap();
