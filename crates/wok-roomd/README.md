@@ -247,8 +247,12 @@ checks missed history and tries again after withdrawal. The recovery test
 copies a stopped data directory, including its salt and tombstones, starts
 a fresh relay and checks that access still requires a new supervisor lease.
 
-CI uses a 65-second sample. For a full day run the following on a Unix host
-with `ps` available. The test starts its own relay, renews the lease, sends
+The soak runs for 30 minutes by default. CI sets `WOK_SOAK_SECONDS=65`
+for a short sample. To run the soak alone, use the command below on a Unix
+host with `ps` available. On the 0.9.0 tag, set `WOK_SOAK_SECONDS=1800`
+explicitly for the same half-hour run.
+
+The test starts its own relay, renews the lease, sends
 a signed event every two seconds and checks every live id. It prints
 resident memory in KiB and delivery latency in microseconds every 30
 messages. Retain the output with the commit and executable digest.

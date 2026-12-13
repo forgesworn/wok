@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The room relay soak now defaults to 30 minutes. CI continues to run a
+  65-second sample. Set `WOK_SOAK_SECONDS` to choose another duration.
+
 ## 0.9.0 - 2026-12-13
 
 - Member writes to separate rooms can commit concurrently. The relay
