@@ -26,7 +26,7 @@ FROM runtime
 # owner and mode, so `/data` arrives owned by `wok` and closed to others.
 COPY --from=build /runtime/ /
 COPY --from=build /src/target/release/wokd /usr/local/bin/wokd
-COPY LICENSE /usr/share/doc/wok/LICENSE
+COPY LICENSE THIRD_PARTY_LICENSES.txt /usr/share/doc/wok/
 LABEL org.opencontainers.image.licenses=MIT \
       org.opencontainers.image.source=https://github.com/forgesworn/wok \
       org.opencontainers.image.description="Members-only Nostr relay with scoped guest grants"

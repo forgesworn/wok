@@ -15,13 +15,14 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use thiserror::Error;
 use wok_store::relay::{AUTH_WINDOW_SECS, names_relay};
 use wok_store::{
-    EventStore, EventStoreError, MAX_EXPIRE_EVENTS, PutOutcome, SqliteEventStore, StoreOptions,
-    Visibility,
+    EventStore, EventStoreError, MAX_EXPIRE_EVENTS, PreparedPut, PutOutcome, SqliteEventStore,
+    StoreOptions, Visibility,
 };
 
 /// How long one snapshot from the supervisor stays in force. Without a newer
@@ -90,7 +91,7 @@ pub struct DeviceGrant {
     pub write: bool,
 }
 /// Which door a connection came in by. It is chosen once, at authentication.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Door {
     /// An admitted device, reading and writing its room.
     Room,
@@ -105,6 +106,17 @@ pub struct Access {
     door: Door,
 }
 impl Access {
+    pub(crate) fn room(&self) -> &str {
+        &self.room
+    }
+
+    fn visibility(&self) -> Visibility {
+        match self.door {
+            Door::Room => Visibility::Sheltered,
+            Door::Ask => Visibility::Public,
+        }
+    }
+
     pub fn door(&self) -> Door {
         self.door
     }
@@ -116,6 +128,34 @@ pub struct Live {
     pub room: String,
     pub door: Door,
     pub event: Event,
+    pub(crate) json: Arc<str>,
+}
+
+impl Live {
+    fn new(access: &Access, put: PreparedPut) -> Self {
+        let (event, json) = put.into_parts();
+        Self {
+            room: access.room.clone(),
+            door: access.door,
+            event,
+            json,
+        }
+    }
+}
+
+/// Only filters scoped for this authenticated connection enter a subscription.
+pub(crate) struct Subscription(Vec<Filter>);
+
+impl Subscription {
+    pub(crate) fn matches(&self, access: &Access, live: &Live) -> bool {
+        use nostr::filter::MatchEventOptions;
+        live.room == access.room
+            && live.door == access.door
+            && self
+                .0
+                .iter()
+                .any(|filter| filter.match_event(&live.event, MatchEventOptions::default()))
+    }
 }
 
 /// No room keys, authority secrets or participant names enter this type.
@@ -433,33 +473,86 @@ impl RoomRelay {
         now: u64,
     ) -> Result<(PutOutcome, Live)> {
         self.check(access, now, true)?;
-        self.ingest(access, event, now)
+        let pending = self.validate(access, event, now)?;
+        let put = Self::prepare(access, event, now)?;
+        let store = self.writable_store(&access.room)?;
+        let outcome = store
+            .put_prepared_batch(std::slice::from_ref(&put))
+            .pop()
+            .ok_or(RoomError::Unavailable)??;
+        // An ask that failed to commit must not open a right to answer.
+        if let Some(end) = pending {
+            self.asks
+                .insert((access.room.clone(), access.key.clone()), end);
+        }
+        Ok((outcome, Live::new(access, put)))
     }
-    /// The supervisor can forward the keeper's already-signed closing pair
-    /// without holding a device or authority secret. The node profile uses
-    /// the room authority as its inviter; no other author or kind is accepted.
+
+    fn prepare(access: &Access, event: &Event, now: u64) -> Result<PreparedPut> {
+        PreparedPut::new(access.visibility(), event.clone(), now, false)
+            .map_err(|_| RoomError::Invalid)
+    }
+
+    /// Accept one closing event from the local supervisor.
     pub fn publish_closing(
         &mut self,
         room: &str,
         event: &Event,
         now: u64,
     ) -> Result<(PutOutcome, Live)> {
+        self.publish_closing_events(room, std::slice::from_ref(event), now)?
+            .pop()
+            .ok_or(RoomError::Invalid)
+    }
+
+    /// Check the whole request against one snapshot and commit before fan-out.
+    pub(crate) fn publish_closing_events(
+        &mut self,
+        room: &str,
+        events: &[Event],
+        now: u64,
+    ) -> Result<Vec<(PutOutcome, Live)>> {
         self.live()?;
         let spec = self.rooms.get(room).ok_or(RoomError::Removed)?;
-        if event.pubkey.to_hex() != spec.inviter || !matches!(event.kind.as_u16(), 1461 | 1462) {
-            return Err(RoomError::Invalid);
-        }
         let access = Access {
             room: room.into(),
             key: spec.inviter.clone(),
             door: Door::Room,
         };
-        self.ingest(&access, event, now)
-    }
-    fn ingest(&mut self, access: &Access, event: &Event, now: u64) -> Result<(PutOutcome, Live)> {
-        if event.verify().is_err() || event.kind.as_u16() == 22242 {
-            return Err(RoomError::Invalid);
+        let prepare = |event: &Event| {
+            if event.pubkey.to_hex() != spec.inviter || !matches!(event.kind.as_u16(), 1461 | 1462)
+            {
+                return Err(RoomError::Invalid);
+            }
+            self.validate(&access, event, now)?;
+            Self::prepare(&access, event, now)
+        };
+        match events {
+            [event] => {
+                let put = prepare(event)?;
+                let outcome = self
+                    .writable_store(room)?
+                    .put_prepared_batch(std::slice::from_ref(&put))
+                    .pop()
+                    .ok_or(RoomError::Unavailable)??;
+                Ok(vec![(outcome, Live::new(&access, put))])
+            }
+            [one, two] => {
+                let pair = [prepare(one)?, prepare(two)?];
+                let results = self.writable_store(room)?.put_atomic_pair(&pair)?;
+                Ok(results
+                    .into_iter()
+                    .zip(pair)
+                    .map(|(outcome, put)| (outcome, Live::new(&access, put)))
+                    .collect())
+            }
+            _ => Err(RoomError::Invalid),
         }
+    }
+
+    /// Check room policy without changing state. The returned expiry is for
+    /// a pending ask, to be recorded only after signature verification and commit.
+    fn validate(&self, access: &Access, event: &Event, now: u64) -> Result<Option<u64>> {
         let room = self.rooms.get(&access.room).ok_or(RoomError::Removed)?;
         let existing_room = room.existing && access.door == Door::Room;
         let has_expiration = event
@@ -512,10 +605,14 @@ impl RoomRelay {
                 if self.asks.len() >= 1024 && !self.asks.contains_key(&id) {
                     return Err(RoomError::Full);
                 }
-                self.asks.insert(id, expiration.ok_or(RoomError::Invalid)?);
+                return Ok(expiration);
             }
         }
-        let hash = self.hash(&access.room);
+        Ok(None)
+    }
+
+    fn writable_store(&mut self, room: &str) -> Result<&mut SqliteEventStore> {
+        let hash = self.hash(room);
         let other_bytes = self
             .stores
             .iter()
@@ -525,20 +622,7 @@ impl RoomRelay {
             })?;
         let store = self.stores.get_mut(&hash).ok_or(RoomError::Unavailable)?;
         store.set_byte_ceiling(self.max_bytes.saturating_sub(other_bytes));
-        let visibility = if access.door == Door::Room {
-            Visibility::Sheltered
-        } else {
-            Visibility::Public
-        };
-        let outcome = store.put(visibility, event, now)?;
-        Ok((
-            outcome,
-            Live {
-                room: access.room.clone(),
-                door: access.door,
-                event: event.clone(),
-            },
-        ))
+        Ok(store)
     }
     fn filter(&self, access: &Access, mut filter: Value) -> Result<Filter> {
         if access.door == Door::Ask {
@@ -548,6 +632,36 @@ impl RoomRelay {
         }
         serde_json::from_value(filter).map_err(|_| RoomError::Invalid)
     }
+    /// Scope every filter before reading. The store merges on keys before
+    /// loading bodies, respecting each limit and the overall 128-event cap.
+    pub(crate) fn subscribe(
+        &self,
+        access: &Access,
+        raw: Vec<Value>,
+        now: u64,
+    ) -> Result<(Subscription, Vec<String>)> {
+        self.check(access, now, false)?;
+        let filters = raw
+            .into_iter()
+            .map(|f| self.filter(access, f))
+            .collect::<Result<Vec<_>>>()?;
+        let store = self
+            .stores
+            .get(&self.hash(&access.room))
+            .ok_or(RoomError::Unavailable)?;
+        let mut page = Vec::new();
+        let mut bytes = 0;
+        store.query_stored_any_each(access.visibility(), &filters, now, &mut |row| {
+            bytes += row.json.len();
+            if bytes > 2 * 1024 * 1024 {
+                return false;
+            }
+            page.push(row.json);
+            true
+        })?;
+        Ok((Subscription(filters), page))
+    }
+
     pub fn query(&self, access: &Access, filter: Value, now: u64) -> Result<Vec<Event>> {
         self.check(access, now, false)?;
         let filter = self.filter(access, filter)?;
@@ -555,15 +669,7 @@ impl RoomRelay {
             .stores
             .get(&self.hash(&access.room))
             .ok_or(RoomError::Unavailable)?;
-        Ok(store.query(
-            if access.door == Door::Room {
-                Visibility::Sheltered
-            } else {
-                Visibility::Public
-            },
-            &filter,
-            now,
-        )?)
+        Ok(store.query(access.visibility(), &filter, now)?)
     }
     pub fn delivers(&self, access: &Access, live: &Live, filter: Value, now: u64) -> bool {
         use nostr::filter::MatchEventOptions;
