@@ -21,6 +21,10 @@ use tokio_tungstenite::tungstenite::Message;
 use wok_ws::PATH;
 use wokd::{Config, RemoveError, RunError, Target, serve};
 
+#[cfg(unix)]
+#[path = "support/container.rs"]
+mod container;
+
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -58,6 +62,15 @@ async fn start(dir: &Path, members: &[&Keys]) -> Running {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}{PATH}", listener.local_addr().unwrap());
     start_at(dir, members, listener, url).await
+}
+
+async fn restart(dir: &Path, members: &[&Keys], url: &str) -> Running {
+    let address = url
+        .strip_prefix("ws://")
+        .and_then(|value| value.split('/').next())
+        .expect("a local WebSocket address");
+    let listener = TcpListener::bind(address).await.unwrap();
+    start_at(dir, members, listener, url.to_owned()).await
 }
 
 /// [`start`] on `listener`, with `url` as the address clients name.
@@ -290,9 +303,18 @@ async fn member(url: &str, keys: &Keys) -> Socket {
     socket
 }
 
+/// Send `event` and return the reply to it, passing over any live EVENT
+/// frame: a subscription that `query` opened stays open after its EOSE, and
+/// the writer answers an event before it announces it, so an event stored
+/// just before a query may still come live after it.
 async fn publish(socket: &mut Socket, event: &Event) -> Value {
     send(socket, json!(["EVENT", event])).await;
-    receive(socket).await
+    loop {
+        let frame = receive(socket).await;
+        if frame[0] != "EVENT" {
+            return frame;
+        }
+    }
 }
 
 /// The events a REQ returns before EOSE (or the CLOSED frame instead).
@@ -787,6 +809,58 @@ impl Drop for Daemon {
     }
 }
 
+/// `wokd probe`, a container's health check: it passes while the relay
+/// listens, fails before and after, and never makes or locks the store.
+#[cfg(unix)]
+#[test]
+fn the_probe_passes_only_while_the_relay_listens_and_leaves_the_store_alone() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let path = tmp.path().join("wokd.toml");
+    let alice = Keys::generate();
+    let port = free_port();
+    let url = format!("ws://127.0.0.1:{port}{PATH}");
+    // An unspecified address, as a container's relay has: the probe tries
+    // loopback.
+    let text = config_text(&data, &[&alice], &url, "");
+    std::fs::write(&path, format!("listen = \"0.0.0.0:{port}\"\n{text}")).unwrap();
+    let probe = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_wokd"))
+            .arg("probe")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let config = path.to_str().unwrap();
+
+    let before = probe(&["--config", config]);
+    assert_eq!(before.status.code(), Some(1), "{before:?}");
+    assert!(!data.exists(), "the probe made no data directory");
+
+    let daemon = Daemon::start(&path);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async { drop(member_once_listening(&url, &alice).await) });
+    // The relay holds the data directory's lock all the while.
+    let during = probe(&["--config", config]);
+    assert!(during.status.success(), "{during:?}");
+    daemon.stop();
+
+    let after = probe(&["--config", config]);
+    assert_eq!(after.status.code(), Some(1), "{after:?}");
+    // A health check reserves 2, so a wrong command line or file is 1 too.
+    for args in [
+        &[][..],
+        &["--config"],
+        &["--config", "/nonexistent/wokd.toml"],
+    ] {
+        let wrong = probe(args);
+        assert_eq!(wrong.status.code(), Some(1), "{args:?}: {wrong:?}");
+    }
+}
+
 /// A port nothing listens on, for a configuration's `listen`.
 #[cfg(unix)]
 fn free_port() -> u16 {
@@ -1174,3 +1248,233 @@ async fn with_relay_information_off_the_relay_serves_no_document() {
     assert!(!body.contains("supported_nips"));
     running.stop().await;
 }
+
+#[allow(clippy::too_many_arguments)]
+fn room_grant(
+    keeper: &Keys,
+    server: &str,
+    room: &str,
+    guest: &Keys,
+    device: &Keys,
+    created_at: u64,
+    status: &str,
+    expiration: u64,
+) -> Event {
+    room_grant_named(
+        "ab12cd34ef56ab12cd34ef56ab12cd34",
+        keeper,
+        server,
+        room,
+        guest,
+        device,
+        created_at,
+        status,
+        expiration,
+    )
+}
+
+/// [`room_grant`] under a grant id of the caller's, for a second grant.
+#[allow(clippy::too_many_arguments)]
+fn room_grant_named(
+    grant: &str,
+    keeper: &Keys,
+    server: &str,
+    room: &str,
+    guest: &Keys,
+    device: &Keys,
+    created_at: u64,
+    status: &str,
+    expiration: u64,
+) -> Event {
+    EventBuilder::new(Kind::from(24242), "")
+        .tags([
+            Tag::parse(["t", "event-grant"]).unwrap(),
+            Tag::parse(["server", server]).unwrap(),
+            Tag::parse(["d", room]).unwrap(),
+            Tag::parse(["p", &guest.public_key().to_hex()]).unwrap(),
+            Tag::parse(["device", &device.public_key().to_hex()]).unwrap(),
+            Tag::parse(["grant", grant]).unwrap(),
+            Tag::parse(["read", "1460"]).unwrap(),
+            Tag::parse(["read", "1462"]).unwrap(),
+            Tag::parse(["read", "20461"]).unwrap(),
+            Tag::parse(["write", "1460"]).unwrap(),
+            Tag::parse(["write", "20461"]).unwrap(),
+            Tag::parse(["expiration", &expiration.to_string()]).unwrap(),
+            Tag::parse(["status", status]).unwrap(),
+        ])
+        .custom_created_at(created_at.into())
+        .finalize(keeper)
+        .unwrap()
+}
+
+fn room_note(device: &Keys, room: &str, text: &str) -> Event {
+    EventBuilder::new(Kind::from(1460), text)
+        .tags([Tag::parse(["d", room]).unwrap()])
+        .finalize(device)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_keeper_grants_one_room_to_a_guest_and_revokes_it_across_restarts() {
+    let tmp = TempDir::new().unwrap();
+    let keeper = Keys::generate();
+    let guest = Keys::generate();
+    let device = Keys::generate();
+    let room = "11".repeat(32);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let server = start(tmp.path(), &[&keeper]).await;
+    let active = room_grant(
+        &keeper,
+        &server.url,
+        &room,
+        &guest,
+        &device,
+        now,
+        "active",
+        now + 3600,
+    );
+    let mut keeper_socket = member(&server.url, &keeper).await;
+    assert_eq!(publish(&mut keeper_socket, &active).await[2], true);
+    assert_eq!(publish(&mut keeper_socket, &active).await[2], true);
+    assert!(
+        query(&mut keeper_socket, json!({"ids": [active.id]}))
+            .await
+            .unwrap()
+            .is_empty(),
+        "authority is installed, never stored as room content"
+    );
+    drop(keeper_socket);
+    let url = server.url.clone();
+    server.stop().await;
+
+    let server = restart(tmp.path(), &[&keeper], &url).await;
+    let mut guest_socket = member(&server.url, &guest).await;
+    let note = room_note(&device, &room, "only this room");
+    assert_eq!(publish(&mut guest_socket, &note).await[2], true);
+    let read = query(&mut guest_socket, json!({"kinds": [1460], "#d": [room]}))
+        .await
+        .unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0]["id"], note.id.to_hex());
+    let elsewhere = room_note(&device, &"22".repeat(32), "outside the grant");
+    assert_eq!(publish(&mut guest_socket, &elsewhere).await[2], false);
+    drop(guest_socket);
+
+    let revoked = room_grant(
+        &keeper,
+        &server.url,
+        &room,
+        &guest,
+        &device,
+        now + 1,
+        "revoked",
+        now + 3600,
+    );
+    let mut keeper_socket = member(&server.url, &keeper).await;
+    assert_eq!(publish(&mut keeper_socket, &revoked).await[2], true);
+    drop(keeper_socket);
+    server.stop().await;
+
+    let server = restart(tmp.path(), &[&keeper], &url).await;
+    let (mut socket, challenge) = connect(&server.url).await;
+    let refused = auth(&mut socket, &server.url, &challenge, &guest).await;
+    assert_eq!(
+        refused[2], false,
+        "the revoked grant stays revoked: {refused}"
+    );
+    server.stop().await;
+}
+
+/// A guest's right to read is checked against the grants again whenever
+/// they change. Here they change while a burst is on its way to a guest:
+/// another guest is granted another room in the middle of it. The guest's
+/// verdict has to be refreshed, on the blocking pool, before its next event
+/// goes out, and it still gets every event of its own room, once each and
+/// in the order committed. In eight runs that logged it, the refresh came
+/// once a run, at the first event of a batch of live events.
+#[tokio::test]
+async fn a_guest_reads_a_burst_live_while_the_grants_change() {
+    // Under the door's frame budget for one connection, with the keeper's
+    // AUTH and two grants beside it.
+    const BURST: usize = 100;
+    let tmp = TempDir::new().unwrap();
+    let keeper = Keys::generate();
+    let (guest, device) = (Keys::generate(), Keys::generate());
+    let (other, other_device) = (Keys::generate(), Keys::generate());
+    let (room, other_room) = ("11".repeat(32), "22".repeat(32));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let server = start(tmp.path(), &[&keeper]).await;
+    let mut keeper_socket = member(&server.url, &keeper).await;
+    let granted = room_grant(
+        &keeper,
+        &server.url,
+        &room,
+        &guest,
+        &device,
+        now,
+        "active",
+        now + 3600,
+    );
+    assert_eq!(publish(&mut keeper_socket, &granted).await[2], true);
+
+    let mut guest_socket = member(&server.url, &guest).await;
+    send(
+        &mut guest_socket,
+        json!(["REQ", "room", {"kinds": [1460], "#d": [room], "limit": 0}]),
+    )
+    .await;
+    assert_eq!(receive(&mut guest_socket).await, json!(["EOSE", "room"]));
+
+    let notes: Vec<Event> = (0..BURST)
+        .map(|n| room_note(&keeper, &room, &format!("burst {n}")))
+        .collect();
+    let change = room_grant_named(
+        "cd34ef56ab12cd34ef56ab12cd34ef56",
+        &keeper,
+        &server.url,
+        &other_room,
+        &other,
+        &other_device,
+        now,
+        "active",
+        now + 3600,
+    );
+    // All of it sent before any reply is read, the grant in the middle.
+    for (n, note) in notes.iter().enumerate() {
+        if n == BURST / 2 {
+            send(&mut keeper_socket, json!(["EVENT", change])).await;
+        }
+        send(&mut keeper_socket, json!(["EVENT", note])).await;
+    }
+
+    let mut seen = Vec::with_capacity(BURST);
+    while seen.len() < BURST {
+        let frame = receive(&mut guest_socket).await;
+        assert_eq!(frame[0], "EVENT", "{frame}");
+        assert_eq!(frame[1], "room");
+        seen.push(frame[2]["id"].as_str().unwrap().to_owned());
+    }
+    let sent: Vec<String> = notes.iter().map(|note| note.id.to_hex()).collect();
+    assert_eq!(seen, sent);
+    assert_eq!(
+        next_within(&mut guest_socket, Duration::from_millis(200)).await,
+        None,
+        "nothing else: no second copy, and no word of the other grant"
+    );
+    for _ in 0..=BURST {
+        let answer = receive(&mut keeper_socket).await;
+        assert_eq!(answer[0], "OK", "{answer}");
+        assert_eq!(answer[2], true, "{answer}");
+    }
+    server.stop().await;
+}
+
+#[cfg(unix)]
+#[path = "support/tls_deploy.rs"]
+mod tls_deploy;

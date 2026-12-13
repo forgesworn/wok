@@ -1,5 +1,315 @@
 # Changelog
 
+## Unreleased
+
+## 0.9.1 - 2026-12-13
+
+- `wok-ws` sends an already committed event's acknowledgement before
+  returning that event to its publisher through a live subscription,
+  even when the connection has spent its Tokio scheduling budget.
+- The room relay soak now defaults to 30 minutes. CI continues to run a
+  65-second sample. Set `WOK_SOAK_SECONDS` to choose another duration.
+
+## 0.9.0 - 2026-12-13
+
+- Member writes to separate rooms can commit concurrently. The relay
+  accounts for their shared byte limit without querying every other
+  database on each write. It checks the grant again after waiting.
+- The private status reply adds aggregate connection, delivery, refusal,
+  latency, queue, database and supervisor lease metrics.
+- Added four-room load and previous-release checks, a configurable
+  24-hour soak, simulated network interruption and offline restore tests.
+  The database schema and authenticated WebSocket protocol are unchanged.
+
+## 0.8.4 - 2026-12-13
+
+- `wok-roomd` now queues live events separately for each room and door. A
+  burst in one room can no longer interrupt an unrelated room's live stream.
+  Connections share each verified event and its stored JSON. Filters are
+  scoped and parsed once when the subscription opens.
+- A rejected replacement closes the previous subscription. A history page
+  takes the newest distinct events across all filters, even when an earlier
+  filter alone has 128 matches.
+- The supervisor's pair of closing events commits together. If either event
+  fails validation, storage or quota checks, neither new event is delivered
+  or recorded. A retry still accepts events already stored.
+- The container now includes both licence files in `/usr/share/doc/wok/`.
+
+- `THIRD_PARTY_LICENSES.txt` collects the licence notices of the crates that
+  ship in `wok-roomd` and `wokd`, for binary distributions. Regenerate it with
+  `python3 scripts/licences.py`; `scripts/check` and Linux CI fail when it no longer
+  matches `Cargo.lock`.
+- `wokd probe --config <file>`: exits 0 when the relay that file configures
+  accepts a connection, and 1 otherwise, for a container's health check. The
+  image has no shell, so a check that ran one could not pass. The probe
+  reads the file and nothing else: it never opens the store or takes its
+  lock.
+- `wok-roomd`: the connection limit is the operator's, `--max-connections`
+  (1 to 256), and is 128 by default where it was a fixed 32. Three quarters
+  may be at the ask door, as 24 of 32 were, a choice that leaves members at
+  least a quarter however many strangers knock. Every room a device has open is a
+  connection of its own, so one node's few people, each with a phone and a
+  desktop, filled 32, and every connection after that was refused with a
+  503 until one closed.
+- `wok-roomd`: a connection is pinged every 30 seconds and closed once it
+  has sent nothing, not even a pong, for 90. A phone that changed network
+  left its old connections holding their slots until the proxy in front gave
+  up on them, ten minutes or more later.
+- `wok-roomd`: it writes a line to standard error, at most once a minute
+  and only when it turned connections away or closed silent ones: how many
+  and why, with no key, room id or address. It wrote nothing while it ran,
+  so a full node refused connections without a trace.
+
+## 0.8.3 - 2026-12-10
+
+A security fix and nothing else: `serde_json` moves from 1.0.151 to
+1.0.157. The store schema (version 5), the file format and the wire
+protocol are as in 0.8.2. The changes on `main` since 0.8.2, `wok-roomd`'s
+connection limit and pings, are not in this release.
+
+- `wok-roomd` and `wokd` parse a client's frames as JSON values, and
+  `wok-store` turns on `serde_json`'s `raw_value` feature. With both, one
+  crafted frame, sent before AUTH, overflowed the stack and aborted the
+  process
+  ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)).
+  The published 0.8.2 `wok-roomd` and `wokd` image (Linux arm64) each
+  aborted on one such frame; this release's builds of both refused it and
+  stayed up. Replace 0.8.2's `wok-roomd`, and any `wokd` image of 0.8.2 or
+  earlier.
+- The same update fixes
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html)
+  (deserialising a `RawValue` from a map skipped its JSON validation) and
+  [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html)
+  (a `bool` map key could give an error message that was not UTF-8).
+
+## 0.8.2 - 2026-11-26
+
+Two fixes to `wok-roomd`'s delivery, of history and live events. Nothing
+else changes: the store schema (version 5), the file format and the wire
+protocol are as in 0.8.1, and the container image, which holds `wokd`
+alone, behaves as 0.8.1's did.
+
+- `wok-roomd`: a device that asks for history during a burst of live
+  events is no longer disconnected once the page is sent. The page was
+  written with an access check under the node's one lock before every
+  event, while the connection read nothing live, so the burst filled the
+  128-event live queue and the device was told to reconnect. With a reader
+  following four devices that send 110 events each, and asking for a
+  128-event page partway through, 13 of 20 runs dropped it. Now the query
+  checks access under the lock and the page goes out as live frames do,
+  checked again whenever the allowlist changes and at least every quarter
+  of a second; in 40 runs none was dropped. A connection whose access ends
+  partway through a page is now told so and closed properly, where it was
+  closed with no notice.
+- `wok-roomd`: a `sync` while a connection is writing, a lease renewal
+  included, makes it check access once, where every frame it wrote after
+  the `sync` until the batch ended checked again under the lock.
+
+## 0.8.1 - 2026-11-26
+
+A fix to `wok-roomd`'s live delivery. Nothing else changes: the store
+schema (version 5), the file format and the wire protocol are as in 0.8.0,
+and the container image, which holds `wokd` alone, behaves as 0.8.0's did.
+
+- `wok-roomd`: a burst of live events no longer disconnects the devices
+  sending it. Each connection matched every live event in its own trip
+  under the node's one lock and checked access again in another before
+  each send, so a device that was publishing fell behind the 128-event live
+  queue and was told to reconnect. With four devices sending 110 events
+  each to twelve subscribed connections, all ten runs dropped publishers.
+  Now a connection sends what has queued live before it reads its next
+  frame, and takes up to 64 queued events (or 64 KiB of them) at a time,
+  matched in one trip under the lock, where `delivers` checks access for
+  each event. In 30 runs the deepest queue was 8 events; without the order
+  it was 24. With the lock held a millisecond longer on every trip, the
+  same burst reached every connection in about 8 seconds, and one event at
+  a time it ran past the node's 15-second lease. While a batch is written,
+  access is checked again whenever the allowlist changes and at least every
+  quarter of a second, where it was checked before every frame.
+
+## 0.8.0 - 2026-11-25
+
+Performance, and a smaller container image. The store schema (version 5),
+the file format and the wire protocol are unchanged from 0.7.0, and a
+volume written by the 0.7.0 image opens under this one.
+
+- Breaking for the container image: it has no shell, so nothing can be
+  `docker exec`ed in a running container. An operator's removal, which
+  needs the relay stopped as before, now runs as a container of its own
+  against the same volume and configuration; `wokd`'s README gives the
+  command. Nothing else an operator does changes.
+- `wok-store`: a batch of ordinary events keeps its savepoint journals in
+  memory. SQLite's default moves a journal to a temporary file once one
+  event has changed sixteen pages and keeps it there for the rest of the
+  transaction, so every later event cost two writes for each page it
+  touched, in the system's temporary directory rather than the store's own.
+  Storing 18,000 events on Linux took 679,989 `pwrite` calls and 2,637
+  temporary files before, and 315,939 calls and no file after. On macOS
+  (medians of six rounds) 32 submitters stored 18,964 events a second where
+  they stored 10,114, and one event a commit 9,072 where it was 4,693. A
+  batch keeps SQLite's default if it carries a deletion, an event with more
+  than 64 tags, or one that replaces a stored version with more than 64 tag
+  rows; so do expiry sweeps, an operator's removal and a purge. The journal
+  held in memory is therefore one ordinary event's: 66 KiB for a short note
+  and 1.4 MiB at the most measured. Android builds already kept every
+  journal in memory. No change to the schema or the file format.
+- `wok-store`: the store's connections choose each query plan from the
+  statement alone (SQLite's query planner stability guarantee). SQLite
+  otherwise looks at some bound values as it plans and compiles a cached
+  statement again when one has changed, which was every run: about a third
+  of a history query's time. A one-row lookup takes 1.6 µs where it took
+  9.7, and a page of 20 to 50 events 17 to 32 per cent less (macOS, medians
+  of three rounds). The plans are the ones SQLite chose before: a test
+  compares them for every query shape and for every statement the store's
+  connections keep prepared. Removal and migration statements, which are
+  compiled for one use, are not in it.
+- `wokd`: a guest's scope lookup keeps one compiled statement, with the
+  same plan stability: 1.8 µs a lookup where it was 5.0.
+- `wokd` caps its runtime's blocking pool at 8 threads
+  (`BLOCKING_THREADS`), where tokio allows 512. Signature checks run there,
+  and a burst of writes from 24 connections used to leave 81 to 121 threads
+  and 8.8 to 10.4 MB of heap; it now leaves 13 threads and 6.8 to 7.4 MB,
+  with no loss of throughput.
+- `wokd`, `wok-roomd` and `wok-bench` are built with whole-program
+  optimisation in one codegen unit and without a symbol table
+  (`[profile.release]`), for size: `wokd`'s speed is level. A panic still
+  names its file and line; a backtrace shows addresses. An application that
+  links the libraries keeps its own profile.
+- The container image builds its SQLite without the extensions `wokd` never
+  uses (full-text search, R-tree, JSON, dbstat, soundex, loadable
+  extensions, deprecated interfaces, shared cache) and without memory
+  statistics. With the profile above, `wokd` in the arm64 image is 5.13 MB
+  where it was 8.47 MB.
+- `wok-ws`: a connection takes every `OK` that has landed as one batch and
+  puts them on the socket in one write. The writer answers a whole commit
+  at once, and each of its `OK`s used to be flushed on its own. Nothing
+  waits to make a batch, and the order of the `OK`s is as it was: usually
+  the order sent, never promised. With one connection pipelining 24,000
+  events on Linux, client and relay in one process made 25,555 `sendto`
+  calls where they made 48,032; 24,000 of each are the client's own frames,
+  so the relay's writes fell from about 24,000 to about 1,550.
+- The container image is built on a distroless base
+  (`gcr.io/distroless/cc-debian13`): glibc, libgcc and `wokd`, with no shell
+  and no package manager. Compressed, the arm64 image is 13.1 MB where it
+  was 33.4 MB. The `wok` user, its uid 10001 and `/data` with its mode are as
+  they were, and a volume written by the 0.7.0 image opens under this one.
+  Nothing can be `docker exec`ed in it: an operator's removal runs as its
+  own container, as `wokd`'s README shows. CI now also stores an event with
+  500 tags and a deletion of 40 events in the image, the writes that need a
+  temporary file, and runs a removal there.
+- `wokd` hands the allocator's free memory back to the kernel every 30
+  seconds on Linux with glibc. After two bursts of writes from 24
+  connections its heap stood at 6.5 to 6.6 MB, and at 4.1 to 4.3 MB once a
+  trim had run; the relay before these changes settled at 7.2 to 7.4 MB. A
+  trim takes 0.2 to 0.3 ms as a rule and runs off the worker threads.
+- `wokd` links secp256k1's small precomputed tables (`lowmemory`): 1.1 MB
+  less binary (with the trim above, 4.08 MB in the arm64 image where it was
+  5.13 MB) and about 1 MB less resident memory once a signature has been
+  checked. A signature check takes 23.9 µs where it took 19.7 (Linux arm64,
+  parse included); the relay's frame budget admits 64 events a second over
+  time, so that is a quarter of a millisecond in each second at worst.
+  Cargo unifies features across one build, so a build that includes `wokd`
+  gives the small tables to every package in it; `wok-bench` and `wok-roomd`
+  built on their own keep the full ones, and the benchmark image now builds
+  the two separately.
+- `wok-store`: an addressable event asked for by its author, kind and `d`
+  tag is found from the tag index. A filter that names `authors` was always
+  answered from the author's events, each one's tags probed, so the lookup
+  cost a probe for every event of that kind the author had. With about 78
+  of them (100,000 events from 64 authors, release build) it took 137 to
+  177 µs at the median on arm64 macOS and 130 to 148 µs on Linux, and it
+  takes 3.2 to 3.7 µs and 2.8 to 2.9 µs now. Before a query that names
+  `authors` and a tag, the store counts the rows the driving tag's values
+  hold between them, in one statement and to no more than 17; at 16 or
+  fewer the tag index drives, and the author and kind are checked on each
+  event its rows lead to. Both shapes select the same events, so the count
+  only chooses what the answer costs. A tag with more than 16 values is not
+  counted. The count takes 1.1 to 1.5 µs for one value and 5.9 µs for
+  sixteen (arm64 macOS, as are the figures that follow). A query that names
+  an author and a common tag pays it and gains nothing: 1.5 µs beside a
+  statement that took 10.7 µs. An author with a single event of the kind is
+  the case that loses: 1.7 µs before, 2.7 µs when the value has one row and
+  4.8 µs when it has sixteen. Sixteen `d` values asked of an author with
+  400 events of the kind took 657 µs and take 25 µs; asked of an author
+  with only those sixteen they took 23.5 µs and take 24.6 µs. A `COUNT` is
+  answered as before.
+- `wok-ws`: a subscriber's live events go out several to a write. The
+  writer announces a whole commit at once, so a connection's queue holds its
+  events together, and each used to be matched and flushed on its own. A
+  connection now takes what is queued behind the event it was woken for, up
+  to 64 events or 16 KiB of frames (the socket's write buffer), and writes
+  them together in the order they were queued. Its own events still come
+  back after their `OK`s: those are taken after the last event of the batch
+  and sent first. With one connection pipelining 24,000 events to eight
+  subscribers on Linux, client and relay in one process made 37,812 `sendto`
+  calls where they made 217,807: the 192,000 live frames went out in about
+  12,300 writes, where each had its own. With 16 connections writing to 32
+  subscribers the door acknowledged 23,850 writes a second where it
+  acknowledged 17,660 (medians of 52 cells each, in a Docker VM on a busy
+  host). One writer showed no difference.
+- `wok-bench`: `--socket-subscribers N` attaches connections that hold an
+  open `REQ` and read every event of a socket cell live. A subscriber that
+  lags or misses an event fails the run. The default is none, so earlier
+  figures still compare.
+
+## 0.7.0 - 2026-11-24
+
+- `wok-roomd`, a second program: a keeper-controlled room relay, moved here
+  from the Bothy node where it was built. Each room has a database of its
+  own, a supervisor on the same machine pushes the allowlist over a private
+  Unix socket and renews it every 15 seconds, an ask door takes sealed
+  requests for a room's inviter from keys not yet admitted, and purging a
+  room deletes its database and leaves a 30-day tombstone. The control
+  protocol and the flags are unchanged from the Bothy build. So is the
+  layout of the data directory: the names of the room stores, which a test
+  now pins, and the store schema. Checked after the release on one machine:
+  a directory written by a Bothy build, with a purged room's tombstone in
+  it, was opened and read by 0.7.0. The command is now `wok-roomd`, with no
+  `room-relay` word before the flags. It is not in the container image.
+- `wok-roomd` runs on Unix-like systems only. On Windows the crate is empty
+  and the binary exits with a message.
+- `url` moves to 2.5.9 for RUSTSEC-2026-0592, in the lockfile only.
+- No change to the libraries, `wokd` or the store schema (version 5).
+
+## 0.6.4 - 2026-11-20
+
+- The embedded phone profile waits 30 seconds without a commit before
+  truncating the WAL, so intermittent writes can share a checkpoint.
+  It also checkpoints at the 500-page threshold and when the store closes.
+
+## 0.6.3 - 2026-11-20
+
+- The embedded phone store profile budgets 1.75 MiB for SQLite page
+  caches, with 1 MiB for the writer and 256 KiB each for the two readers
+  and the checkpointer.
+- WebSocket EVENT intake uses the transport's bytes directly. A verified
+  event can have its authority and store preparation checked on the same
+  worker when the work permit is immediately available.
+
+- WebSocket doors reserve capacity before reading a history page. Up to
+  four replies across both doors may be in progress, with up to two from
+  the public door. Waiting for capacity leaves SQLite readers free, and
+  embedded hosts can set the limits with `Door::with_history_limits`.
+
+- SQLite serves multi-filter REQs by merging the ordered keys from each
+  filter, then reading only the bodies reached by the relay's reply budget.
+  The keys and bodies come from one read snapshot. Buffered replies are
+  held until the reader's authority has been checked again.
+- `wok-bench relay query --set overlap` measures a two-filter REQ that
+  returns the same page as `authors_kinds`. Use `--read-set overlap` to
+  measure it alongside held-socket writes.
+
+## 0.6.2 - 2026-11-19
+
+- The container image workflow also publishes each `v*` release tag as
+  `ghcr.io/forgesworn/wok:<version>`, beside the commit tag, and refuses a
+  tag that does not match the workspace version. `main` still publishes
+  `latest`.
+- `wokd`'s README names the published image and says that a containerised
+  `wokd` needs `listen = "0.0.0.0:7447"`: on the default loopback address
+  inside a container, the published port reached nothing.
+- No change to the libraries, `wokd` or the store schema (version 5).
+
 ## 0.6.1 - 2026-11-15
 
 - `wok-ws`: a REQ's query, and the authority check before it, now take one

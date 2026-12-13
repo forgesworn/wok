@@ -1,17 +1,26 @@
 # wokd
 
 `wokd` is a members-only Nostr relay built on Wok. One instance serves one
-group: you list the group's public keys, and only those keys can read or
-write anything. ForgeSworn publishes the software and runs no instance of it.
-Whoever runs one operates it, and is responsible for it.
+group: you list its keeper public keys, which have full access, and those
+keepers can sign room-scoped grants for guests. ForgeSworn publishes the
+software and runs no instance of it. Whoever runs one operates it, and is
+responsible for it.
 
 ## What it does
 
 - Every read, write, count and reconciliation needs NIP-42 authentication as
-  a listed key. A key that is not listed is refused when it authenticates,
-  and gets nothing. It is not challenged again, so a client does not keep
-  signing: everything else it sends on that connection is refused as
-  `restricted:`, and a listed key can still authenticate there.
+  a listed keeper or a guest with a current grant. A key with neither is
+  refused when it authenticates, and gets nothing. It is not challenged again,
+  so a client does not keep signing: everything else it sends on that
+  connection is refused as `restricted:`, and a key with access can still
+  authenticate there.
+- A keeper's signed kind-24242 `t=event-grant` event names this relay's exact
+  `ws://` or `wss://` `/events` URL, one room, a guest persona and device, the
+  allowed kinds and an expiry. The relay installs it as authority, never as
+  room history. Ordinary rooms currently read kinds 1460, 1462 and 20461 and
+  write kinds 1460 and 20461; calls, new invitations, rekeys and protected MLS
+  are outside this guest profile. Exact retries are safe. A newer grant,
+  terminal revocation, expiry or removal of its keeper takes away the access.
 - It listens on loopback (`127.0.0.1:7447`) unless you say otherwise. Anyone
   who can reach the address can open a connection and receive the AUTH
   challenge; only members can authenticate.
@@ -49,6 +58,42 @@ client sent. Anyone who can connect can cause that warning, so it points at
 
 Several groups means one instance each.
 
+The repository root also has a production Docker image definition. It builds
+only `wokd`, runs it as uid 10001 and keeps state in `/data`; it is not the
+benchmark image. CI publishes it for amd64 and arm64 as
+`ghcr.io/forgesworn/wok`: each release tag as its version (`0.9.1` for
+`v0.9.1`), and `main` as `latest`. Pin a version. The image's SQLite is built
+without the extensions `wokd` never uses (full-text search, R-tree, JSON and
+the like); the `Dockerfile` lists them. Its base is distroless: `wokd` is the
+only program in it, so there is no shell to `docker exec` into, and anything
+you run in it is a `wokd` command. Or build it yourself:
+
+```sh
+docker build -t localhost/wokd:dev .
+docker run --rm -p 127.0.0.1:7447:7447 \
+  -v "$PWD/wokd.toml:/etc/wokd/wokd.toml:ro" \
+  -v wok-data:/data localhost/wokd:dev
+```
+
+In that configuration, use `data_dir = "/data"` and `listen =
+"0.0.0.0:7447"`. Inside a container, loopback is the container's own, so a
+relay left on the default `127.0.0.1:7447` cannot be reached through the
+published port. The `-p 127.0.0.1:7447:7447` above still keeps it on the
+host's loopback. The [Compose deployment bundle](../../deploy/README.md)
+adds TLS and keeps this listener private; do not expose plain `ws://` beyond
+loopback or a deliberately isolated network.
+
+For a health check, `wokd probe --config <file>` exits 0 when the relay that
+file configures accepts a connection within five seconds, on loopback if its
+`listen` address is unspecified, and 1 otherwise. It reads the file and
+nothing else, so it runs beside the relay, and it needs no shell. It is available
+from version 0.8.4.
+
+```yaml
+healthcheck:
+  test: ["CMD", "/usr/local/bin/wokd", "probe", "--config", "/etc/wokd/wokd.toml"]
+```
+
 ## Changing the members
 
 Edit `members` and send `wokd` SIGHUP (`kill -HUP <pid>`; under systemd,
@@ -57,8 +102,9 @@ new list without a restart:
 
 - A removed key's open subscriptions are closed with `CLOSED`
   (`restricted: sheltered authority changed`), then its connection. Nothing
-  more is read or stored for it, and it is refused if it comes back. What it
-  stored stays in the store, and what it was sent stays with its clients;
+  more is read or stored for it, and it is refused if it comes back. Grants it
+  issued stop counting too, so its guests lose their scoped access. What the
+  key stored stays in the store, and what it was sent stays with its clients;
   `wokd remove` is for the first.
 - An added key can authenticate, on a new connection or on one that had not
   yet authenticated. A client that key used before the reload was refused
@@ -79,19 +125,24 @@ SIGHUP does not stop `wokd`, so closing the terminal it runs in leaves it
 running; stop it with SIGTERM or Ctrl-C. On Windows there is no SIGHUP, and
 a change of members takes a restart.
 
-## What members and the operator can see
+## What members, guests and the operator can see
 
-- Every member reads everything the group stores.
+- Every keeper reads everything the group stores. A guest reads only the
+  rooms and kinds its current grants name, and writes only with the granted
+  device key. The relay never fans a grant out as content.
 - Events are stored as clients send them. Unless a client encrypts an event
   (a NIP-59 gift wrap, say, which still shows its outer event), its content
   can be read by you, by anyone with the data directory or its backups, and
   by every member.
-- A member can store an event signed by any key, including keys outside the
+- A keeper can store an event signed by any key, including keys outside the
   group. NIP-09 deletion is its author's alone, so nobody can delete such an
   event over the protocol; you can, with `wokd remove`.
 - On Unix-like systems, a data directory `wokd` creates is readable by its
   owner only; an existing one is used as it is, with a warning if others can
-  read it.
+  read it. `events.sqlite` holds room events and `room-authority.sqlite`
+  holds signed grants, their exact receipts and replay watermarks. Back up
+  both together. `wokd remove` removes content, not authority; revoke a grant
+  with its signed terminal or remove its keeper.
 
 ## Removing content
 
@@ -100,6 +151,14 @@ Stop the relay, remove, start it again:
 ```
 wokd remove --config wokd.toml --id <event id> [--id <event id> ...]
 wokd remove --config wokd.toml --author <npub>
+```
+
+With the container image, run the removal as its own container on the
+stopped relay's configuration and volume:
+
+```sh
+docker run --rm -v "$PWD/wokd.toml:/etc/wokd/wokd.toml:ro" -v wok-data:/data \
+  localhost/wokd:dev remove --config /etc/wokd/wokd.toml --id <event id>
 ```
 
 - A removal is refused while the relay is running on that data directory.
@@ -128,9 +187,31 @@ client is, and the connection budget and the AUTH deadline are what hold
 strangers back.
 
 The relay runs on 2 worker threads (`workers`) rather than one per core,
-with its store's work on threads of its own. On Linux with glibc it caps
+with its store's work on threads of its own. Signature checks and each
+connection's store steps share a pool of at most 8 more, however many frames
+are in flight. On Linux with glibc it caps
 the allocator at 2 arenas at start-up, unless `MALLOC_ARENA_MAX` is already
-set in its environment, in which case that value stands.
+set in its environment, in which case that value stands. There it also hands
+the allocator's free memory back to the kernel every 30 seconds, so what a
+burst of writes used does not stay resident.
+
+## Testing a container image
+
+From the repository root on macOS or Linux, run the CI smoke tests against a
+local image. The first starts two containers in turn with the same volume.
+It checks keeper and guest access, then verifies that the event and grant
+revocation survive replacing the first container. The second stores an event
+with 500 tags and a deletion of 40 events, the writes that need a temporary
+file, then runs `wokd remove` in the image on the stopped relay's volume.
+
+```sh
+WOK_TEST_IMAGE=localhost/wokd:dev cargo test --locked -p wokd --test wokd -- \
+  --ignored --exact container::packaged_relay_preserves_member_events \
+  container::packaged_relay_takes_wide_writes_and_an_operators_removal
+```
+
+To check an upgrade, set `WOK_TEST_PREVIOUS_IMAGE` as well: the first test
+then writes with that image and reads the same volume with `WOK_TEST_IMAGE`.
 
 ## Your responsibilities
 

@@ -9,6 +9,8 @@ mod inbox;
 pub use inbox::*;
 
 use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
@@ -54,6 +56,46 @@ const STATEMENT_CACHE: usize = 64;
 /// Up to this many values of the driving tag are merged branch by branch,
 /// each walking the tag index newest-first; more fall back to one sorted scan.
 const MAX_MERGED_VALUES: usize = 32;
+/// The most rows of the tag index the driving tag's values may hold between
+/// them for a filter that names `authors` to be driven from that index all
+/// the same. A tag with more values than this is not counted. See
+/// [`build_query`] and [`SqliteEventStore::drive`].
+///
+/// The count is one statement: 1.1 to 1.5 µs for one value, 2.9 µs for four
+/// and 5.9 µs for sixteen. A filter whose tag is common pays that and no
+/// more. At this bound the count and the tag index answer one value in
+/// 4.8 µs, which is what the author's events take when the author has this
+/// many of the kind; with fewer rows the tag index takes less (2.7 µs for
+/// one), and with more events the author's index takes 0.2 µs for each,
+/// without bound: 55 µs for 256 of them. An author with a single event of
+/// the kind is the case that loses: 1.7 µs before, and up to the 4.8 µs
+/// (release build, arm64 macOS, 25 November 2026).
+const RARE_TAG_ROWS: usize = 16;
+/// A rare tag with more values than this is read in one scan and its rows
+/// sorted; with this many or fewer each value is a branch of a merge, as for
+/// a tag with no author named. The two forms take the same 8.6 µs for six
+/// values. For two the merge takes 3.1 µs and the scan 5.1; for sixteen the
+/// merge takes 27 µs and the scan 18. Sixteen `d` values asked of an author
+/// with 400 events of the kind took 657 µs from the author's events and
+/// take 25 µs, the count included; asked of an author with only those
+/// sixteen they took 23.5 µs and take 24.6 (as above).
+const RARE_MERGED_VALUES: usize = 6;
+/// The rows 1 to [`RARE_TAG_ROWS`] values of one tag hold between them in
+/// the tag index, counted no further than the last parameter: one statement
+/// for each number of values, so that a filter with several costs one count
+/// rather than one for each.
+static RARE_TAG_SQL: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+    (1..=RARE_TAG_ROWS)
+        .map(|values| {
+            let marks: Vec<String> = (3..values + 3).map(|n| format!("?{n}")).collect();
+            format!(
+                "SELECT count(*) FROM (SELECT 1 FROM tags INDEXED BY tags_by_time WHERE visibility=?1 AND name=?2 AND value IN ({}) LIMIT ?{})",
+                marks.join(","),
+                values + 3
+            )
+        })
+        .collect()
+});
 /// Filter shapes whose built SQL is kept; the cache starts again when full.
 const SQL_CACHE_SHAPES: usize = 256;
 /// Bytes of built SQL the cache may hold; it starts again when a new entry
@@ -123,6 +165,11 @@ impl Checkpoint for SqliteCheckpoint {
 /// caches is at most `writer_cache_kib + READ_CONNECTIONS * reader_cache_kib
 /// + checkpoint_cache_kib` (plus 1 MiB for the warm-up while it runs).
 ///
+/// Beside the caches the writer holds the savepoint journal of the one
+/// ordinary event it is applying (see `savepoint_journal`): 66 KiB for a
+/// short note and about 1.4 MiB for the largest event that qualifies,
+/// replacing another as large (measured on 24 November 2026).
+///
 /// The server cache sizes come from the 2026-10-30 cache spike (three rounds,
 /// system allocator), which compared writer/reader caches of 2 MiB/1 MiB (the
 /// slice-4 defaults) with 512 KiB/256 KiB: household live footprint 10.7 to
@@ -139,13 +186,12 @@ pub struct StoreOptions {
     /// phone 1 MiB. A larger cache did not speed up a burst on its own
     /// (first touches miss at any size) and costs heap.
     pub writer_cache_kib: u32,
-    /// Page cache of each read-only connection, in KiB (heap). Server default
-    /// 256 KiB (from the cache spike; SQLite's default is 2 MiB); phone
-    /// 512 KiB. Every commit by another connection empties a reader's cache
+    /// Page cache of each read-only connection, in KiB (heap). Both profiles
+    /// use 256 KiB. Every commit by another connection empties a reader's cache
     /// anyway, so it only serves reuse between commits.
     pub reader_cache_kib: u32,
     /// Page cache of the checkpoint thread's connection, in KiB (heap).
-    /// Server default 256 KiB, the reader value; phone 1 MiB. A checkpoint
+    /// Both profiles use 256 KiB. A checkpoint
     /// copies WAL frames into the database without going through this cache,
     /// so it rarely fills.
     pub checkpoint_cache_kib: u32,
@@ -227,12 +273,13 @@ impl StoreOptions {
         }
     }
 
-    /// A phone keeper: small caches and map, a smaller WAL, no warm-up.
+    /// A phone keeper with a smaller map and earlier size-triggered WAL
+    /// checkpoints. Wait 30 seconds without a commit before truncating the
+    /// WAL so nearby writes share a checkpoint.
+    /// The 1 MiB writer and 256 KiB reader and checkpoint caches together
+    /// budget 1.75 MiB across the four connections.
     pub fn phone() -> Self {
         Self {
-            writer_cache_kib: 1024,
-            reader_cache_kib: 512,
-            checkpoint_cache_kib: 1024,
             mmap_bytes: if cfg!(target_pointer_width = "64") {
                 128 * 1024 * 1024
             } else {
@@ -240,6 +287,7 @@ impl StoreOptions {
             },
             checkpoint_pages: 500,
             wal_ceiling_pages: 4096,
+            idle_truncate_after: Duration::from_secs(30),
             warm_max_bytes: 16 * 1024 * 1024,
             ..Self::server()
         }
@@ -1000,6 +1048,37 @@ pub trait EventStore: Send + Sync {
         }
         Ok(())
     }
+    /// The newest distinct rows selected by any of `filters`, up to
+    /// [`MAX_QUERY_EVENTS`] overall. Each filter selects its own limited
+    /// page before the merge. Rows arrive newest first, then by id. Return
+    /// `false` from `f` to stop. As with [`Self::query_stored_each`], the
+    /// callback must not block or call back into this store.
+    ///
+    /// The default merges the results of [`Self::query_stored`]. Stores
+    /// that can merge on keys and read bodies on demand should override it.
+    fn query_stored_any_each(
+        &self,
+        visibility: Visibility,
+        filters: &[Filter],
+        now: u64,
+        f: &mut dyn FnMut(StoredEvent) -> bool,
+    ) -> Result<(), EventStoreError> {
+        let mut merged = BTreeMap::new();
+        for filter in filters {
+            for event in self.query_stored(visibility, filter, now)? {
+                merged.insert((Reverse(event.created_at), event.id.clone()), event);
+                if merged.len() > MAX_QUERY_EVENTS {
+                    merged.pop_last();
+                }
+            }
+        }
+        for event in merged.into_values() {
+            if !f(event) {
+                break;
+            }
+        }
+        Ok(())
+    }
     /// NIP-45: how many events in the partition match any of `filters`, each
     /// counted once, up to [`MAX_EXACT_COUNT`] + 1: a larger answer means
     /// "more than [`MAX_EXACT_COUNT`]". Each filter's `limit` is ignored. A
@@ -1566,6 +1645,9 @@ pub struct SqliteEventStore {
     /// multi-row insert, for the differential test.
     #[cfg(test)]
     pub(crate) legacy_tags: AtomicBool,
+    /// Test seam: batches whose savepoint journals were kept in memory.
+    #[cfg(test)]
+    pub(crate) memory_journals: AtomicU64,
 }
 
 /// How a test makes one event exceed its budget, so that the real
@@ -2127,6 +2209,7 @@ PRAGMA user_version=2;"))?;
         // The writer's heap cache stays small; hot pages live in the memory
         // map. Set after any migration, which runs on SQLite's defaults.
         conn.pragma_update(None, "cache_size", -i64::from(options.writer_cache_kib))?;
+        stable_plans(&conn)?;
         set_mmap(&conn, options.mmap_bytes);
         let reader_mmap = options.reader_mmap_bytes.min(options.mmap_bytes);
         let readers = if wal {
@@ -2191,6 +2274,8 @@ PRAGMA user_version=2;"))?;
             reruns: AtomicU64::new(0),
             #[cfg(test)]
             legacy_tags: AtomicBool::new(false),
+            #[cfg(test)]
+            memory_journals: AtomicU64::new(0),
         })
     }
     fn has_headroom(&self, guard: bool, extra: u64) -> Result<bool, EventStoreError> {
@@ -3013,10 +3098,31 @@ fn open_reader(
     )?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "query_only", true)?;
+    stable_plans(&conn)?;
     conn.pragma_update(None, "cache_size", -i64::from(cache_kib))?;
     set_mmap(&conn, mmap_bytes);
     conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
     Ok(conn)
+}
+
+/// Have the connection choose every plan from the statement alone, never
+/// from the values bound to it (SQLite's query planner stability guarantee).
+///
+/// Left to itself SQLite looks at some bound values while it plans (a
+/// `LIMIT`, a comparison with 0 or 1), marks the statement, and compiles it
+/// again on its next run whenever such a value has changed. A statement
+/// returned to the statement cache has its bindings cleared, so every reuse
+/// counted as a change: each cached query was parsed and planned again on
+/// every run, about a third of the time of a history query (measured on
+/// 24 November 2026: a one-row lookup took 9.7 µs before and 1.6 µs after).
+/// The plans themselves are unchanged, which
+/// `stable_plans_are_the_plans_bound_values_chose` holds the store to.
+fn stable_plans(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+        true,
+    )?;
+    Ok(())
 }
 
 /// `PRAGMA mmap_size`. Best effort: a build or platform that refuses the map
@@ -3090,6 +3196,44 @@ fn spawn_warmer(
                 }
             }
         })?)
+}
+
+/// Where the writer keeps the journal of a savepoint: wholly in memory
+/// (`true`), or as SQLite does by default (`false`). Returns whether the
+/// setting was applied.
+///
+/// Every event of a batch is applied inside a savepoint, and SQLite copies
+/// each page the savepoint first changes into that journal so that the event
+/// can be undone alone. By default the journal moves to a temporary file once
+/// it passes 64 KiB (sixteen 4 KiB pages), and stays there for the rest of
+/// the transaction: every later event then costs two writes for each page it
+/// touches, more than the commit itself writes, and the pages are written
+/// outside the store's directory, in the system's temporary directory.
+/// Measured on 24 November 2026, storing 18,000 events on Linux took 679,989
+/// `pwrite` calls and 2,637 temporary files with the default journal, and
+/// 315,939 calls and no file with it in memory.
+///
+/// In memory the journal is freed as each event's savepoint is released, so
+/// it holds one event's pages at a time. That is bounded by the event (its
+/// tags and its size) and by the version it replaces, which is why only
+/// batches of ordinary events that replace little use it
+/// ([`PreparedPut::journal_fits_memory`], [`replaces_little`]): a deletion,
+/// an expiry sweep, an operator's removal and a purge can each cover any
+/// number of pages, and keep the default. Android builds of the
+/// bundled SQLite keep every journal in memory whatever is asked here
+/// (`SQLITE_TEMP_STORE=3`).
+///
+/// The setting takes effect when a transaction begins, so it is changed
+/// only between transactions.
+fn savepoint_journal(conn: &Connection, in_memory: bool) -> bool {
+    let mode = if in_memory { "MEMORY" } else { "DEFAULT" };
+    match conn.pragma_update(None, "temp_store", mode) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, mode, "event-store temp_store was not changed for a batch");
+            false
+        }
+    }
 }
 
 fn exec(
@@ -3395,7 +3539,52 @@ impl PreparedPut {
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral
     }
+
+    /// Whether the pages this event's own rows change are few enough to
+    /// journal in memory; see [`savepoint_journal`]. A deletion can remove
+    /// any number of events, and every indexed tag costs pages of its own.
+    /// What the event replaces is [`replaces_little`]'s to say.
+    fn journal_fits_memory(&self) -> bool {
+        !self.is_deletion() && self.event.tags.len() <= MEMORY_JOURNAL_TAGS
+    }
 }
+
+/// Whether what `put` would replace is small enough to journal in memory. A
+/// replaceable or addressable event removes the stored version at its
+/// coordinate inside its own savepoint, tag rows and all, so a two-tag event
+/// replacing one of 511 tags changes as many pages as that one did (2.6 MiB
+/// of journal, measured on 24 November 2026). Asked before the transaction
+/// begins, under the writer's lock, so nothing changes the answer before the
+/// event is applied. An answer that cannot be read is "no".
+fn replaces_little(conn: &Connection, put: &PreparedPut) -> bool {
+    let event = &put.event;
+    let Some(coordinate) = coordinate(event) else {
+        return true;
+    };
+    let bound = MEMORY_JOURNAL_TAGS as i64;
+    probe(
+        conn,
+        "SELECT count(*) FROM (SELECT 1 FROM events e INDEXED BY events_coordinate CROSS JOIN tags t ON t.seq=e.seq WHERE e.visibility=? AND e.author=? AND e.kind=? AND e.coordinate=? LIMIT ?)",
+        params![
+            put.visibility.key(),
+            event.pubkey.as_bytes(),
+            event.kind.as_u16(),
+            coordinate,
+            bound + 1
+        ],
+        |row| row.get::<_, i64>(0),
+    )
+    .ok()
+    .flatten()
+    .is_some_and(|tags| tags <= bound)
+}
+
+/// Most tags an event may carry, and most tag rows the version it replaces
+/// may hold, for its batch to journal in memory. An event of 511 indexed tags
+/// changed about 1,300 pages (5.4 MiB of journal); at this bound the most
+/// measured was 1.4 MiB, for a 250 KiB addressable event of 64 tags replacing
+/// another as large (24 November 2026).
+const MEMORY_JOURNAL_TAGS: usize = 64;
 
 /// One batch may keep starting events for at most this long. Events behind
 /// that point are not refused: they come back as [`EventStoreError::Deferred`]
@@ -3941,6 +4130,7 @@ impl SqliteEventStore {
         idxs: &[usize],
         results: &mut [Option<PutResult>],
         began: std::time::Instant,
+        atomic: bool,
     ) -> Result<BatchEnd, EventStoreError> {
         // The first event a pass reaches is always started, whatever the
         // clock says, so every pass makes progress.
@@ -4018,6 +4208,17 @@ impl SqliteEventStore {
                 Err(error) => return Err(error.into()),
             }
         }
+        // An atomic pair cannot use the writer's usual partial success or
+        // retry just the remaining item. Refuse before either becomes visible.
+        if atomic {
+            for &i in idxs {
+                if let Some(Err(error)) = &results[i] {
+                    self.budget.disarm();
+                    tx.rollback()?;
+                    return Err(again(error));
+                }
+            }
+        }
         // Once, just before the commit and for the whole batch: the disk
         // must still leave each ordinary event's reserve. Deletions are
         // exempt, as one at a time.
@@ -4052,13 +4253,55 @@ impl SqliteEventStore {
         Ok(BatchEnd::Committed { reclaimed })
     }
 
+    /// Store two persistent events together, or leave the store unchanged.
+    /// As for individual puts, an existing event counts as a successful retry.
+    /// Unlike a writer batch this never retries a subset after a refusal.
+    pub fn put_atomic_pair(
+        &self,
+        pair: &[PreparedPut; 2],
+    ) -> Result<[PutOutcome; 2], EventStoreError> {
+        for put in pair {
+            if put.is_ephemeral() {
+                return Err(EventStoreError::Invalid);
+            }
+            if !put.is_deletion() && !self.has_headroom(true, self.reserves(put).1)? {
+                return Err(EventStoreError::Full);
+            }
+        }
+        let mut conn = self.lock()?;
+        let mut results = [None, None];
+        let end = self.run_batch(
+            &mut conn,
+            pair,
+            &[0, 1],
+            &mut results,
+            std::time::Instant::now(),
+            true,
+        );
+        self.budget.disarm();
+        match end? {
+            BatchEnd::Short { .. } => Err(EventStoreError::Full),
+            BatchEnd::Lost { error, .. } => Err(error),
+            BatchEnd::Committed { reclaimed } => {
+                if reclaimed {
+                    self.checkpoint_after_reclaim(&conn);
+                }
+                self.enforce_wal_ceiling(&conn);
+                let [Some(Ok(one)), Some(Ok(two))] = results else {
+                    return Err(EventStoreError::Poisoned);
+                };
+                Ok([one, two])
+            }
+        }
+    }
+
     /// Take the write lock and settle `idxs`, retrying without the events a
     /// shrinking disk cannot hold. Every index ends with a result.
     fn commit_batch(
         &self,
         batch: &[PreparedPut],
         results: &mut [Option<PutResult>],
-        mut idxs: Vec<usize>,
+        idxs: Vec<usize>,
     ) {
         let mut conn = match self.lock() {
             Ok(conn) => conn,
@@ -4069,21 +4312,45 @@ impl SqliteEventStore {
                 return;
             }
         };
+        let in_memory = idxs
+            .iter()
+            .all(|&i| batch[i].journal_fits_memory() && replaces_little(&conn, &batch[i]))
+            && savepoint_journal(&conn, true);
+        #[cfg(test)]
+        if in_memory {
+            self.memory_journals.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        self.settle_batch(&mut conn, batch, results, idxs);
+        // Whatever the writer runs next (an expiry sweep, a removal, a
+        // batch with a deletion) starts from SQLite's default again.
+        if in_memory {
+            savepoint_journal(&conn, false);
+        }
+    }
+
+    /// [`Self::commit_batch`] once the write lock is held.
+    fn settle_batch(
+        &self,
+        conn: &mut Connection,
+        batch: &[PreparedPut],
+        results: &mut [Option<PutResult>],
+        mut idxs: Vec<usize>,
+    ) {
         // One budget for the whole call: a pass run again after an event was
         // lost does not get a fresh one, or interrupted events could stack
         // their time without end.
         let began = std::time::Instant::now();
         while !idxs.is_empty() {
-            let end = self.run_batch(&mut conn, batch, &idxs, results, began);
+            let end = self.run_batch(conn, batch, &idxs, results, began, false);
             // Never leave an expired timer on the connection for whatever
             // runs next, not even its BEGIN.
             self.budget.disarm();
             match end {
                 Ok(BatchEnd::Committed { reclaimed }) => {
                     if reclaimed {
-                        self.checkpoint_after_reclaim(&conn);
+                        self.checkpoint_after_reclaim(conn);
                     }
-                    self.enforce_wal_ceiling(&conn);
+                    self.enforce_wal_ceiling(conn);
                     return;
                 }
                 Ok(BatchEnd::Short { lost }) => {
@@ -4131,6 +4398,9 @@ impl SqliteEventStore {
     }
 }
 
+/// One expiry sweep: the events due by `?1`, at most `?2` of them.
+const EXPIRE_SQL: &str = "DELETE FROM events WHERE rowid IN (SELECT rowid FROM events INDEXED BY events_expiry WHERE expires_at IS NOT NULL AND expires_at<=? ORDER BY expires_at LIMIT ?)";
+
 impl EventStore for SqliteEventStore {
     fn local_inbox(&self) -> Option<&dyn LocalInbox> {
         Some(self)
@@ -4143,7 +4413,7 @@ impl EventStore for SqliteEventStore {
         // Immediate, as in `run_batch`: see there.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let removed = tx.execute(
-            "DELETE FROM events WHERE rowid IN (SELECT rowid FROM events INDEXED BY events_expiry WHERE expires_at IS NOT NULL AND expires_at<=? ORDER BY expires_at LIMIT ?)",
+            EXPIRE_SQL,
             params![now.min(i64::MAX as u64) as i64, MAX_EXPIRE_EVENTS as i64],
         );
         // Do not interrupt commit with a timer that began before the DELETE.
@@ -4237,7 +4507,8 @@ impl EventStore for SqliteEventStore {
         filter: &Filter,
         now: u64,
     ) -> Result<Vec<Event>, EventStoreError> {
-        let Some((sql, values)) = self.query_sql(visibility, filter, now)? else {
+        let Some((sql, values)) = self.query_sql(visibility, filter, now, QueryColumns::Body)?
+        else {
             return Ok(vec![]);
         };
         self.run_query(&sql, values, |json| {
@@ -4253,7 +4524,8 @@ impl EventStore for SqliteEventStore {
         filter: &Filter,
         now: u64,
     ) -> Result<Vec<StoredEvent>, EventStoreError> {
-        let Some((sql, values)) = self.query_sql(visibility, filter, now)? else {
+        let Some((sql, values)) = self.query_sql(visibility, filter, now, QueryColumns::Body)?
+        else {
             return Ok(vec![]);
         };
         self.run_query(&sql, values, StoredEvent::from_stored)
@@ -4271,7 +4543,8 @@ impl EventStore for SqliteEventStore {
         now: u64,
         f: &mut dyn FnMut(StoredEvent) -> bool,
     ) -> Result<(), EventStoreError> {
-        let Some((sql, values)) = self.query_sql(visibility, filter, now)? else {
+        let Some((sql, values)) = self.query_sql(visibility, filter, now, QueryColumns::Body)?
+        else {
             return Ok(());
         };
         self.with_reader(|conn| {
@@ -4282,6 +4555,67 @@ impl EventStore for SqliteEventStore {
                     break;
                 }
             }
+            Ok(())
+        })
+    }
+
+    fn query_stored_any_each(
+        &self,
+        visibility: Visibility,
+        filters: &[Filter],
+        now: u64,
+        f: &mut dyn FnMut(StoredEvent) -> bool,
+    ) -> Result<(), EventStoreError> {
+        if let [filter] = filters {
+            return self.query_stored_each(visibility, filter, now, f);
+        }
+        let mut queries = Vec::with_capacity(filters.len());
+        for filter in filters {
+            if let Some(query) = self.query_sql(visibility, filter, now, QueryColumns::Keys)? {
+                queries.push(query);
+            }
+        }
+        if queries.is_empty() {
+            return Ok(());
+        }
+        self.with_reader(|conn| {
+            // Keys and bodies come from one snapshot. Replacement, expiry
+            // and deletion cannot move a row between the two steps.
+            let tx = conn.unchecked_transaction()?;
+            let mut keys = BTreeSet::new();
+            for (sql, values) in queries {
+                let mut statement = tx.prepare_cached(&sql)?;
+                let mut rows = statement.query(params_from_iter(values))?;
+                while let Some(row) = rows.next()? {
+                    let created_at = u64::try_from(row.get::<_, i64>(0)?)
+                        .map_err(|_| EventStoreError::Corrupt)?;
+                    let key = (
+                        Reverse(created_at),
+                        row.get::<_, [u8; 32]>(1)?,
+                        row.get::<_, i64>(2)?,
+                    );
+                    keys.insert(key);
+                    if keys.len() > MAX_QUERY_EVENTS {
+                        keys.pop_last();
+                    }
+                }
+            }
+
+            {
+                let mut body = tx
+                    .prepare_cached("SELECT json FROM events WHERE seq = ?1 AND visibility = ?2")?;
+                for (Reverse(created_at), id, seq) in keys {
+                    let json = body.query_row(params![seq, visibility.key()], |r| r.get(0))?;
+                    let event = StoredEvent::from_stored(json)?;
+                    if event.created_at != created_at || hex_key(&event.id) != Some(id) {
+                        return Err(EventStoreError::Corrupt);
+                    }
+                    if !f(event) {
+                        break;
+                    }
+                }
+            }
+            tx.commit()?;
             Ok(())
         })
     }
@@ -4337,12 +4671,62 @@ impl SqlCache {
 /// values it binds.
 type BuiltQuery = (Arc<str>, Vec<Value>);
 
+/// What a history plan projects after applying a filter's conditions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryColumns {
+    Body,
+    Keys,
+}
+
+impl QueryColumns {
+    fn select(self, keys: &'static str) -> &'static str {
+        match self {
+            Self::Body => "e.json",
+            Self::Keys => keys,
+        }
+    }
+
+    fn merged(self, keys: String) -> String {
+        match self {
+            Self::Body => format!(
+                "SELECT e.json FROM ({keys}) m CROSS JOIN events e ON e.seq=m.s ORDER BY m.c DESC,m.i ASC"
+            ),
+            Self::Keys => keys,
+        }
+    }
+}
+
+/// Which table a history query walks. See the driver rule on [`build_query`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drive {
+    /// The events, in time order, each tag probed: the shape every filter
+    /// can take, which the tests use as an oracle.
+    Events,
+    /// The driver rule: the tag index unless the filter names `ids` or
+    /// `authors`.
+    Rule,
+    /// The driver rule, and the driving tag's values were counted and are
+    /// rare ([`SqliteEventStore::drive`]): the tag index, `authors` or not.
+    RareTag,
+}
+
+/// The tag a tag-driven statement walks, by its place among the filter's
+/// tags: the one with the fewest values, and the first of those on a tie.
+/// `lens` is each tag's value count, in the filter's order.
+fn driving_tag(lens: impl Iterator<Item = usize>) -> usize {
+    lens.enumerate()
+        .min_by_key(|(_, len)| *len)
+        .map(|(index, _)| index)
+        .unwrap_or(0)
+}
+
 /// The shape of a filter: everything the SQL text [`build_query`] makes for
 /// it depends on, and none of what it binds. Which fields are present, how
-/// many values each holds, and the value count of each tag in order (which
-/// also picks the driving tag and the merge form). `None` for a filter
-/// `build_query` returns nothing for or refuses, which is never cached.
-fn query_shape(filter: &Filter, tag_driven: bool) -> Option<Vec<u32>> {
+/// many values each holds, the value count of each tag in order (which also
+/// picks the driving tag and the merge form), and which table drives. `None`
+/// for a filter `build_query` returns nothing for or refuses, which is never
+/// cached.
+fn query_shape(filter: &Filter, drive: Drive, columns: QueryColumns) -> Option<Vec<u32>> {
     if filter
         .since
         .is_some_and(|since| since.as_secs() > i64::MAX as u64)
@@ -4362,7 +4746,8 @@ fn query_shape(filter: &Filter, tag_driven: bool) -> Option<Vec<u32>> {
         + usize::from(filter.until.is_some());
     let count = |n: Option<usize>| n.map_or(u32::MAX, |n| u32::try_from(n).unwrap_or(u32::MAX - 1));
     let mut shape = vec![
-        u32::from(tag_driven),
+        drive as u32,
+        u32::from(columns == QueryColumns::Keys),
         count(ids),
         count(authors),
         count(kinds),
@@ -4407,6 +4792,49 @@ fn query_values(visibility: Visibility, filter: &Filter, now: u64, limit: usize)
 }
 
 impl SqliteEventStore {
+    /// Which table drives `filter`'s history query. A filter that names
+    /// `authors` and a tag is the one case the filter cannot settle: its
+    /// driving tag's values are counted here, in the tag index, in one
+    /// statement and no further than [`RARE_TAG_ROWS`] between them. At that or fewer the tag index
+    /// drives, which reads at most those rows; past it the author's events
+    /// do, as the driver rule has it. Both shapes select the same events, so
+    /// the count only chooses what the answer costs, and a row committed
+    /// between the count and the query cannot change the answer.
+    ///
+    /// It borrows a reader for itself, so call it outside
+    /// [`Self::with_reader`]: with no reader pool that is the writer's lock.
+    fn drive(&self, visibility: Visibility, filter: &Filter) -> Result<Drive, EventStoreError> {
+        let named = filter.authors.as_ref().is_some_and(|a| !a.is_empty());
+        if !named || filter.ids.is_some() || filter.generic_tags.is_empty() {
+            return Ok(Drive::Rule);
+        }
+        let driver = driving_tag(filter.generic_tags.values().map(|values| values.len()));
+        let Some((name, values)) = filter.generic_tags.iter().nth(driver) else {
+            return Ok(Drive::Rule);
+        };
+        // No value matches nothing, and more values than rows allowed are
+        // not each counted to learn that most of them are unused.
+        if values.is_empty() || values.len() > RARE_TAG_ROWS {
+            return Ok(Drive::Rule);
+        }
+        let (partition, name) = (visibility.key(), name.to_string());
+        let past = RARE_TAG_ROWS as i64 + 1;
+        let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(values.len() + 3);
+        bound.push(&partition);
+        bound.push(&name);
+        bound.extend(values.iter().map(|value| value as &dyn rusqlite::ToSql));
+        bound.push(&past);
+        let rows: i64 = self.with_reader(|conn| {
+            let mut count = conn.prepare_cached(&RARE_TAG_SQL[values.len() - 1])?;
+            Ok(count.query_row(bound.as_slice(), |r| r.get(0))?)
+        })?;
+        Ok(if rows < past {
+            Drive::RareTag
+        } else {
+            Drive::Rule
+        })
+    }
+
     /// The SQL and bound values for one history query, or `None` when it
     /// returns nothing. SQL already built for the filter's shape is reused,
     /// so a repeated page formats no SQL; only its values are collected.
@@ -4415,6 +4843,7 @@ impl SqliteEventStore {
         visibility: Visibility,
         filter: &Filter,
         now: u64,
+        columns: QueryColumns,
     ) -> Result<Option<BuiltQuery>, EventStoreError> {
         if filter.search.is_some() {
             return Err(EventStoreError::Query);
@@ -4426,8 +4855,9 @@ impl SqliteEventStore {
         if limit == 0 {
             return Ok(None);
         }
-        let Some(shape) = query_shape(filter, true) else {
-            return Ok(build_query(visibility, filter, now, limit, true)?
+        let drive = self.drive(visibility, filter)?;
+        let Some(shape) = query_shape(filter, drive, columns) else {
+            return Ok(build_query(visibility, filter, now, limit, drive, columns)?
                 .map(|(sql, values)| (sql.into(), values)));
         };
         let cached = self
@@ -4438,7 +4868,8 @@ impl SqliteEventStore {
         if let Some(sql) = cached {
             return Ok(Some((sql, query_values(visibility, filter, now, limit))));
         }
-        let Some((sql, values)) = build_query(visibility, filter, now, limit, true)? else {
+        let Some((sql, values)) = build_query(visibility, filter, now, limit, drive, columns)?
+        else {
             return Ok(None);
         };
         let sql: Arc<str> = sql.into();
@@ -4492,14 +4923,23 @@ fn membership(sql: &mut String, binds: &mut Binds, field: &str, items: Vec<Value
 /// A filter with 2 to [`MAX_MERGED_VALUES`] (author, kind) pairs and no
 /// `ids` seeks each pair in `events_author_kind` and merges them.
 ///
-/// Driver rule: `authors` wins. Its index (`events_author_kind`) is the only
-/// one that bounds the walk by something the filter names, and a tag value
-/// that is common (`#t`, `#p`) would otherwise be walked row by row until
-/// `limit` hits turn up among an author's older events. So a filter with
-/// `authors` stays event-driven and probes its tags with `EXISTS`. Room
-/// queries (`kinds` + `#d`) have no authors, and a `d` value is selective,
-/// so they stay tag-driven. `tag_driven = false` forces the event-driven
-/// shape, which the tests use as an oracle.
+/// Driver rule ([`Drive::Rule`]): `authors` wins. Its index
+/// (`events_author_kind`) is the only one that bounds the walk by something
+/// the filter names, and a tag value that is common (`#t`, `#p`) would
+/// otherwise be walked row by row until `limit` hits turn up among an
+/// author's older events. So a filter with `authors` stays event-driven and
+/// probes its tags with `EXISTS`. Room queries (`kinds` + `#d`) have no
+/// authors, and a `d` value is selective, so they stay tag-driven.
+///
+/// The rule cannot see how common a value is, and it is wrong for a rare
+/// one: an addressable event asked for by its author, kind and `d` tag was
+/// found by probing every event of that kind the author has. So for a filter
+/// that names `authors` and a tag, [`SqliteEventStore::drive`] counts the
+/// driving tag's rows first, and when they are few [`Drive::RareTag`] drives
+/// it from the tag index as if it named no author; the author and kind are
+/// then checked on each event the tag rows lead to. [`Drive::Events`] forces
+/// the event-driven shape, which the tests use as an oracle. A count
+/// ([`build_count`]) follows the rule alone.
 ///
 /// The tag-driven merges carry `(created_at, id)` only; the JSON of the
 /// at most `limit` survivors is read once, after the merge, so no temporary
@@ -4509,7 +4949,8 @@ fn build_query(
     filter: &Filter,
     now: u64,
     limit: usize,
-    tag_driven: bool,
+    drive: Drive,
+    columns: QueryColumns,
 ) -> Result<Option<(String, Vec<Value>)>, EventStoreError> {
     let mut binds = Binds(Vec::new());
     let vis = binds.add(Value::Integer(visibility.key()));
@@ -4576,7 +5017,14 @@ fn build_query(
         return Err(EventStoreError::Query);
     }
     let limit = binds.add(Value::Integer(limit as i64));
-    if !(tag_driven && filter.ids.is_none() && filter.authors.is_none() && !tags.is_empty()) {
+    const EVENT_KEYS: &str = "e.created_at AS c,e.id AS i,e.seq AS s";
+    let from_tags = match drive {
+        Drive::Events => false,
+        Drive::Rule => filter.authors.is_none(),
+        Drive::RareTag => true,
+    } && filter.ids.is_none()
+        && !tags.is_empty();
+    if !from_tags {
         // Event-driven: walk events in time order and probe each tag.
         for (name, values) in &tags {
             let probe = if values.is_empty() {
@@ -4597,21 +5045,24 @@ fn build_query(
         // first, and the pairs are merged by key as the tag values are. An
         // event has one author and one kind, so no event is in two pairs.
         let pairs = author_marks.len() * kind_marks.len();
-        if tag_driven && filter.ids.is_none() && (2..=MAX_MERGED_VALUES).contains(&pairs) {
+        if drive != Drive::Events
+            && filter.ids.is_none()
+            && (2..=MAX_MERGED_VALUES).contains(&pairs)
+        {
             let branches: Vec<String> = author_marks
                 .iter()
                 .flat_map(|author| kind_marks.iter().map(move |kind| (author, kind)))
                 .map(|(author, kind)| {
                     format!(
-                        "SELECT c,i,s FROM (SELECT e.created_at AS c,e.id AS i,e.seq AS s FROM events e INDEXED BY events_author_kind WHERE e.visibility={vis} AND e.author={author} AND e.kind={kind}{others} ORDER BY e.created_at DESC,e.id ASC LIMIT {limit})"
+                        "SELECT c,i,s FROM (SELECT {EVENT_KEYS} FROM events e INDEXED BY events_author_kind WHERE e.visibility={vis} AND e.author={author} AND e.kind={kind}{others} ORDER BY e.created_at DESC,e.id ASC LIMIT {limit})"
                     )
                 })
                 .collect();
             return Ok(Some((
-                format!(
-                    "SELECT e.json FROM ({} ORDER BY c DESC,i ASC LIMIT {limit}) m CROSS JOIN events e ON e.seq=m.s ORDER BY m.c DESC,m.i ASC",
+                columns.merged(format!(
+                    "{} ORDER BY c DESC,i ASC LIMIT {limit}",
                     branches.join(" UNION ALL ")
-                ),
+                )),
                 binds.0,
             )));
         }
@@ -4627,7 +5078,8 @@ fn build_query(
         };
         return Ok(Some((
             format!(
-                "SELECT e.json FROM events e{by_id} WHERE e.visibility={vis}{conds} ORDER BY e.created_at DESC,e.id ASC LIMIT {limit}"
+                "SELECT {} FROM events e{by_id} WHERE e.visibility={vis}{conds} ORDER BY e.created_at DESC,e.id ASC LIMIT {limit}",
+                columns.select(EVENT_KEYS)
             ),
             binds.0,
         )));
@@ -4635,12 +5087,7 @@ fn build_query(
     if tags.iter().any(|(_, values)| values.is_empty()) {
         return Ok(None);
     }
-    let driver = tags
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, (_, values))| values.len())
-        .map(|(index, _)| index)
-        .unwrap_or(0);
+    let driver = driving_tag(tags.iter().map(|(_, values)| values.len()));
     for (index, (name, values)) in tags.iter().enumerate() {
         if index != driver {
             conds.push_str(&format!(
@@ -4665,18 +5112,14 @@ fn build_query(
     // event's id after its time, so a backward walk is already in that order
     // and stops at the limit however many events share a second.
     let newest = format!("ORDER BY t.created_at DESC,t.id ASC LIMIT {limit}");
-    // The body is read once, for the rows the merge kept, in merge order.
-    let bodies = |merged: String| {
-        format!(
-            "SELECT e.json FROM ({merged}) m CROSS JOIN events e ON e.seq=m.s ORDER BY m.c DESC,m.i ASC"
-        )
-    };
     let sql = if values.len() == 1 {
         // The walk is already in order and stops at the limit, so the body
         // is read for each hit directly; nothing is sorted or merged.
         let one = format!("t.value={}", values[0]);
-        format!("{} {newest}", branch("SELECT", "e.json", &one))
-    } else if values.len() <= MAX_MERGED_VALUES {
+        format!("{} {newest}", branch("SELECT", columns.select(KEYS), &one))
+    } else if values.len() <= MAX_MERGED_VALUES
+        && (drive != Drive::RareTag || values.len() <= RARE_MERGED_VALUES)
+    {
         // Each value's newest rows, merged; UNION drops an event that carries
         // several of the values, as the event-driven shape returns it once:
         // its `(created_at, id, seq)` is the same in every branch.
@@ -4690,15 +5133,16 @@ fn build_query(
                 )
             })
             .collect();
-        bodies(format!(
+        columns.merged(format!(
             "{} ORDER BY c DESC,i ASC LIMIT {limit}",
             branches.join(" UNION ")
         ))
     } else {
-        // Too many branches: one scan of every matching row, sorted. The
-        // sorted rows are keys only.
+        // Too many branches, or more than `RARE_MERGED_VALUES` values that
+        // were counted and hold few rows between them: one scan of every
+        // matching row, sorted. The sorted rows are keys only.
         let any = format!("t.value IN ({})", values.join(","));
-        bodies(format!(
+        columns.merged(format!(
             "SELECT c,i,s FROM ({}) ORDER BY c DESC,i ASC LIMIT {limit}",
             branch("SELECT DISTINCT", KEYS, &any)
         ))
@@ -4817,12 +5261,7 @@ fn count_branch(binds: &mut Binds, vis: &str, at: &str, filter: &Filter) -> Opti
             "SELECT e.seq AS i FROM events e{by_id} WHERE e.visibility={vis}{conds}"
         ));
     }
-    let driver = tags
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, (_, values))| values.len())
-        .map(|(index, _)| index)
-        .unwrap_or(0);
+    let driver = driving_tag(tags.iter().map(|(_, values)| values.len()));
     for (index, tag) in tags.iter().enumerate() {
         if index != driver {
             conds.push_str(&probe("t2", tag));
@@ -5232,6 +5671,79 @@ mod tests {
             .iter()
             .map(|e| e.id.to_hex())
             .collect()
+    }
+
+    #[test]
+    fn merged_history_matches_individual_pages_across_query_shapes() {
+        use serde_json::json;
+
+        let tmp = TempDir::new().unwrap();
+        let db = SqliteEventStore::open(&tmp.path().join("history.sqlite"), 100_000_000).unwrap();
+        let keys = [Keys::generate(), Keys::generate(), Keys::generate()];
+        let corpus = upgrade_corpus(&keys);
+        for (scope, event) in &corpus {
+            db.put(*scope, event, NOW).unwrap();
+        }
+
+        let mut filters = upgrade_filters(&keys, &corpus);
+        filters.push(serde_json::from_value(json!({"limit": 0})).unwrap());
+        for scope in [Visibility::Public, Visibility::Sheltered] {
+            for now in [NOW, NOW + 60] {
+                for (i, filter) in filters.iter().enumerate() {
+                    let other = &filters[(i + 1) % filters.len()];
+                    let group = [filter.clone(), other.clone(), filter.clone()];
+                    let mut expected = BTreeMap::new();
+                    for filter in &group {
+                        for e in db.query_stored(scope, filter, now).unwrap() {
+                            expected.insert((Reverse(e.created_at), e.id.clone()), e);
+                        }
+                    }
+                    let expected = expected
+                        .into_values()
+                        .take(MAX_QUERY_EVENTS)
+                        .collect::<Vec<_>>();
+                    let mut received = Vec::new();
+                    db.query_stored_any_each(scope, &group, now, &mut |event| {
+                        received.push(event);
+                        true
+                    })
+                    .unwrap();
+                    assert_eq!(received, expected, "{scope:?} {now} {group:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merged_history_stops_fetching_bodies_when_the_reader_stops() {
+        let tmp = TempDir::new().unwrap();
+        let db = SqliteEventStore::open(&tmp.path().join("history.sqlite"), 10_000_000).unwrap();
+        let key = Keys::generate();
+        let old = event(&key, 1, NOW - 10, "old", &[]);
+        let new = event(&key, 1, NOW - 5, "new", &[]);
+        let scope = Visibility::Sheltered;
+        db.put(scope, &old, NOW).unwrap();
+        db.put(scope, &new, NOW).unwrap();
+        // A corrupt candidate beyond the page only fails when read.
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE events SET json = '{}' WHERE id = ?",
+                [key_blob(old.id.as_bytes())],
+            )
+            .unwrap();
+        let mut seen = Vec::new();
+        let filters = [Filter::new(), Filter::new()];
+        db.query_stored_any_each(scope, &filters, NOW, &mut |event| {
+            seen.push(event.id);
+            false
+        })
+        .unwrap();
+        assert_eq!(seen, [new.id.to_hex()]);
+        assert!(matches!(
+            db.query_stored_any_each(scope, &filters, NOW, &mut |_| true),
+            Err(EventStoreError::Corrupt)
+        ));
     }
 
     #[test]
@@ -6459,9 +6971,16 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
         ] {
             let filter: Filter = serde_json::from_value(raw.clone()).unwrap();
             let limit = filter.limit.unwrap_or(MAX_QUERY_EVENTS);
-            let (sql, values) = build_query(Visibility::Public, &filter, NOW, limit, true)
-                .unwrap()
-                .unwrap();
+            let (sql, values) = build_query(
+                Visibility::Public,
+                &filter,
+                NOW,
+                limit,
+                Drive::Rule,
+                QueryColumns::Body,
+            )
+            .unwrap()
+            .unwrap();
             let plan = db
                 .with_reader(|conn| Ok(explain(conn, &sql, values)?))
                 .unwrap()
@@ -6506,11 +7025,19 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
             }
             seeded.push(e);
         }
+        // One value with more rows than a rare tag may hold.
+        for i in 0..=RARE_TAG_ROWS as u64 {
+            let e = event(&ka, 1, NOW - 80 + i, "common", &[tag("t", "common")]);
+            for scope in [Visibility::Public, Visibility::Sheltered] {
+                db.put(scope, &e, NOW).unwrap();
+            }
+        }
         let id = seeded[2].id.to_hex();
         let many: Vec<String> = (0..MAX_MERGED_VALUES + 3)
             .map(|i| format!("v{i}"))
             .collect();
         let too_many: Vec<String> = (0..MAX_QUERY_VALUES).map(|i| format!("w{i}")).collect();
+        let mut drives = std::collections::BTreeSet::new();
         let filters = [
             serde_json::json!({}),
             serde_json::json!({"limit": 5}),
@@ -6524,6 +7051,13 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
             serde_json::json!({"#t": ["a", "b"], "#d": ["r"], "since": NOW - 100}),
             serde_json::json!({"#d": ["r"], "#t": ["a", "b"]}),
             serde_json::json!({"authors": [a], "#d": ["r"]}),
+            // The same shape with another value: one rare, one common, so
+            // the shape alone must not pick the SQL.
+            serde_json::json!({"authors": [a], "#t": ["v7"]}),
+            serde_json::json!({"authors": [a], "#t": ["common"]}),
+            serde_json::json!({"authors": [a, b], "kinds": [1, 1460], "#d": ["r", "r1"], "limit": 2}),
+            serde_json::json!({"authors": [b], "#d": ["r"], "#t": ["common", "b"], "until": NOW}),
+            serde_json::json!({"authors": [a, b], "#t": (0..=RARE_MERGED_VALUES).map(|i| format!("v{i}")).collect::<Vec<_>>()}),
             serde_json::json!({"since": NOW - 10, "until": NOW}),
             serde_json::json!({"#d": []}),
             serde_json::json!({"#t": too_many}),
@@ -6537,10 +7071,13 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
                     .limit
                     .unwrap_or(MAX_QUERY_EVENTS)
                     .min(MAX_QUERY_EVENTS);
-                let want = build_query(scope, &filter, NOW, limit, true);
+                // The table the store's own count chooses for it.
+                let drive = db.drive(scope, &filter).unwrap();
+                drives.insert(format!("{drive:?}"));
+                let want = build_query(scope, &filter, NOW, limit, drive, QueryColumns::Body);
                 for pass in 0..2 {
                     let got = db
-                        .query_sql(scope, &filter, NOW)
+                        .query_sql(scope, &filter, NOW, QueryColumns::Body)
                         .map(|q| q.map(|(sql, values)| (sql.to_string(), values)));
                     match (&got, &want) {
                         (Ok(got), Ok(want)) => assert_eq!(got, want, "{raw} pass {pass}"),
@@ -6568,13 +7105,19 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
                 }
             }
         }
+        assert_eq!(
+            drives.into_iter().collect::<Vec<_>>(),
+            ["RareTag", "Rule"],
+            "both routes were cached and compared"
+        );
         // Bounded: many distinct shapes never hold more than the cap.
         for n in 1..=(SQL_CACHE_SHAPES + 40) {
             let values: Vec<String> = (0..n % 40 + 1).map(|i| format!("x{i}")).collect();
             let kinds: Vec<u16> = (0..(n / 40 + 1) as u16).collect();
             let filter: Filter =
                 serde_json::from_value(serde_json::json!({"kinds": kinds, "#t": values})).unwrap();
-            db.query_sql(Visibility::Public, &filter, NOW).unwrap();
+            db.query_sql(Visibility::Public, &filter, NOW, QueryColumns::Body)
+                .unwrap();
             let cache = db.sql_cache.lock().unwrap();
             assert!(cache.entries.len() <= SQL_CACHE_SHAPES);
             assert!(cache.bytes <= SQL_CACHE_BYTES);
@@ -6591,7 +7134,7 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
             )
             .unwrap();
             let (sql, _) = db
-                .query_sql(Visibility::Public, &filter, NOW)
+                .query_sql(Visibility::Public, &filter, NOW, QueryColumns::Body)
                 .unwrap()
                 .unwrap();
             assert!(sql.len() > SQL_CACHE_ENTRY_BYTES);
@@ -6615,7 +7158,7 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
         if limit == 0 {
             return vec![];
         }
-        match build_query(scope, filter, now, limit, false).unwrap() {
+        match build_query(scope, filter, now, limit, Drive::Events, QueryColumns::Body).unwrap() {
             None => vec![],
             Some((sql, values)) => db
                 .run_query(&sql, values, StoredEvent::from_stored)
@@ -6783,9 +7326,16 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
             "limit": 10
         }))
         .unwrap();
-        let (sql, _) = build_query(Visibility::Public, &many, NOW, 10, true)
-            .unwrap()
-            .unwrap();
+        let (sql, _) = build_query(
+            Visibility::Public,
+            &many,
+            NOW,
+            10,
+            Drive::Rule,
+            QueryColumns::Body,
+        )
+        .unwrap()
+        .unwrap();
         assert!(sql.contains("SELECT DISTINCT"));
         let got = ids(&db, Visibility::Public, many.clone(), NOW);
         assert_eq!(got.len(), 10);
@@ -6799,6 +7349,330 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
             db.query(Visibility::Public, &too_many, NOW),
             Err(EventStoreError::Query)
         ));
+    }
+
+    /// A filter that names `authors` and a tag is driven from the tag index
+    /// when its driving tag's values are rare, and from the author's events
+    /// when they are not. Either way it selects what the event-driven shape
+    /// selects, and what NIP-01 says.
+    #[test]
+    fn a_rare_tag_drives_a_query_that_names_authors() {
+        use serde_json::json;
+        let tmp = TempDir::new().unwrap();
+        let db = store(&tmp);
+        let keys = [Keys::generate(), Keys::generate(), Keys::generate()];
+        let hex = |i: usize| keys[i].public_key().to_hex();
+        let rare = RARE_TAG_ROWS as u64;
+        // The first author's share of a value every author carries in turn.
+        let share = |rows: u64| rows.div_ceil(3) as usize;
+        let (edge, past) = (share(rare), share(rare + 1));
+        let target = event(&keys[2], 1, NOW - 900, "target", &[]);
+        let replied = target.id.to_hex();
+        let mut corpus: Vec<(Visibility, Event)> = Vec::new();
+        for scope in [Visibility::Public, Visibility::Sheltered] {
+            let mut add = |e: Event| corpus.push((scope, e));
+            add(target.clone());
+            // Forty articles by one author, a `d` value each: asked for one
+            // of them, the event-driven shape probes all forty.
+            for i in 0..40u64 {
+                let mut tags = vec![tag("d", format!("page-{i}")), tag("t", "common")];
+                if i == 3 {
+                    tags.push(tag("d", "second"));
+                }
+                if i == 5 {
+                    tags.push(tag("expiration", NOW + 1));
+                }
+                add(event(&keys[0], 30023, NOW - 800 + i, "page", &tags));
+            }
+            // An addressable event with no `d` tag, and one whose `d` is the
+            // empty string: both stand at the coordinate "".
+            add(event(&keys[0], 30024, NOW - 700, "no d", &[]));
+            add(event(
+                &keys[1],
+                30024,
+                NOW - 699,
+                "empty d",
+                &[tag("d", "")],
+            ));
+            for i in 0..3u64 {
+                let tags = [tag("e", &replied), tag("p", hex(2))];
+                add(event(
+                    &keys[(i % 2) as usize],
+                    1,
+                    NOW - 600 + i,
+                    "reply",
+                    &tags,
+                ));
+            }
+            // A value with exactly as many rows as a rare tag may hold, one
+            // with a row more, and one with a single row.
+            for i in 0..rare {
+                let author = &keys[(i % 3) as usize];
+                add(event(author, 1, NOW - 500 + i, "edge", &[tag("t", "edge")]));
+            }
+            for i in 0..=rare {
+                let author = &keys[(i % 3) as usize];
+                add(event(author, 1, NOW - 400 + i, "past", &[tag("t", "past")]));
+            }
+            add(event(&keys[0], 1, NOW - 300, "solo", &[tag("t", "solo")]));
+            // Common in the public partition, rare in the sheltered one.
+            let split = if scope == Visibility::Public {
+                rare + 1
+            } else {
+                2
+            };
+            for i in 0..split {
+                add(event(
+                    &keys[0],
+                    1,
+                    NOW - 200 + i,
+                    "split",
+                    &[tag("t", "split")],
+                ));
+            }
+        }
+        for (scope, event) in &corpus {
+            assert!(matches!(db.put(*scope, event, NOW), Ok(PutOutcome::Stored)));
+        }
+        let unused: Vec<String> = (0..=rare).map(|n| format!("unused-{n}")).collect();
+        // More values than are merged branch by branch, read in one scan.
+        let pages: Vec<String> = (1..=RARE_MERGED_VALUES as u64 + 2)
+            .map(|n| format!("page-{n}"))
+            .chain(["second".to_owned()])
+            .collect();
+        // `page-3` and `second` are one event's two `d` tags.
+        let paged = pages.len() - 1;
+        let both = [Drive::RareTag, Drive::RareTag];
+        let neither = [Drive::Rule, Drive::Rule];
+        // The filter, the table that drives it in each partition, and how
+        // many events it finds in each before any has expired.
+        let cases = [
+            (
+                json!({"authors": [hex(0)], "kinds": [30023], "#d": ["page-7"]}),
+                both,
+                [1, 1],
+            ),
+            // Matched on its second `d` tag, which is not its coordinate.
+            (
+                json!({"authors": [hex(0)], "kinds": [30023], "#d": ["second"]}),
+                both,
+                [1, 1],
+            ),
+            // No `d` tag is not the empty `d` tag.
+            (
+                json!({"authors": [hex(0)], "kinds": [30024], "#d": [""]}),
+                both,
+                [0, 0],
+            ),
+            (
+                json!({"authors": [hex(1)], "kinds": [30024], "#d": [""]}),
+                both,
+                [1, 1],
+            ),
+            (
+                json!({"authors": [hex(0), hex(1)], "kinds": [1, 30023], "#d": ["page-1", "page-2", "second"], "limit": 2}),
+                both,
+                [2, 2],
+            ),
+            (json!({"authors": [hex(0)], "#d": ["page-5"]}), both, [1, 1]),
+            (json!({"authors": [hex(0)], "#e": [replied]}), both, [2, 2]),
+            (
+                json!({"authors": [hex(1)], "#p": [hex(2)], "since": NOW - 600, "until": NOW - 599}),
+                both,
+                [1, 1],
+            ),
+            (json!({"authors": [hex(2)], "#d": ["page-7"]}), both, [0, 0]),
+            (
+                json!({"authors": [hex(0)], "#d": ["nowhere"]}),
+                both,
+                [0, 0],
+            ),
+            (
+                json!({"authors": [hex(0)], "#t": ["common"], "limit": 5}),
+                neither,
+                [5, 5],
+            ),
+            // At the bound, and a row past it.
+            (
+                json!({"authors": [hex(0)], "#t": ["edge"]}),
+                both,
+                [edge, edge],
+            ),
+            (
+                json!({"authors": [hex(0)], "#t": ["past"]}),
+                neither,
+                [past, past],
+            ),
+            // The values' rows are counted together.
+            (
+                json!({"authors": [hex(0)], "#t": ["edge", "unused-0"]}),
+                both,
+                [edge, edge],
+            ),
+            (
+                json!({"authors": [hex(0)], "#t": ["edge", "solo"]}),
+                neither,
+                [edge + 1, edge + 1],
+            ),
+            // The driving tag is counted: `e`, with as many values as `t`
+            // and ahead of it.
+            (
+                json!({"authors": [hex(0)], "#e": [replied], "#t": ["common"]}),
+                both,
+                [0, 0],
+            ),
+            (
+                json!({"authors": [hex(0)], "#d": ["page-7"], "#t": ["common", "past"]}),
+                both,
+                [1, 1],
+            ),
+            // More values than rows allowed are not counted at all.
+            (json!({"authors": [hex(0)], "#d": unused}), neither, [0, 0]),
+            (
+                json!({"authors": [hex(0)], "kinds": [30023], "#d": pages}),
+                both,
+                [paged, paged],
+            ),
+            (
+                json!({"authors": [hex(0), hex(1)], "kinds": [1, 30023], "#d": pages, "limit": 3}),
+                both,
+                [3, 3],
+            ),
+            (
+                json!({"authors": [hex(1)], "#d": pages, "since": NOW - 800}),
+                both,
+                [0, 0],
+            ),
+            // Each partition's own rows.
+            (
+                json!({"authors": [hex(0)], "#t": ["split"]}),
+                [Drive::Rule, Drive::RareTag],
+                [rare as usize + 1, 2],
+            ),
+            // Nothing to count: no author named, none at all, or ids.
+            (json!({"#d": ["page-7"]}), neither, [1, 1]),
+            (json!({"authors": [], "#d": ["page-7"]}), neither, [0, 0]),
+            (
+                json!({"ids": [replied], "authors": [hex(2)], "#d": ["page-7"]}),
+                neither,
+                [0, 0],
+            ),
+        ];
+        let mut found = 0;
+        for (raw, drives, counts) in &cases {
+            let filter: Filter = serde_json::from_value(raw.clone()).unwrap();
+            for (at, scope) in [Visibility::Public, Visibility::Sheltered]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    db.drive(scope, &filter).unwrap(),
+                    drives[at],
+                    "{raw} {scope:?}"
+                );
+                let all: Vec<Event> = corpus
+                    .iter()
+                    .filter(|(partition, _)| *partition == scope)
+                    .map(|(_, event)| event.clone())
+                    .collect();
+                // NOW + 1 expires the article that carries an expiration tag.
+                for now in [NOW, NOW + 1] {
+                    let got = ids(&db, scope, filter.clone(), now);
+                    assert_eq!(
+                        got,
+                        oracle(&db, scope, &filter, now),
+                        "{raw} {scope:?} {now}"
+                    );
+                    // The store reads an empty list as matching nothing,
+                    // in every shape; the model reads it as no condition.
+                    if filter.authors.as_ref().is_none_or(|a| !a.is_empty()) {
+                        assert_eq!(got, model(&all, &filter, now), "{raw} {scope:?} {now}");
+                    }
+                    found += got.len();
+                }
+                let got = ids(&db, scope, filter.clone(), NOW);
+                assert_eq!(got.len(), counts[at], "{raw} {scope:?}");
+            }
+        }
+        assert!(found > 80, "{found}");
+        let expiring: Filter =
+            serde_json::from_value(json!({"authors": [hex(0)], "#d": ["page-5"]})).unwrap();
+        assert!(ids(&db, Visibility::Public, expiring, NOW + 1).is_empty());
+
+        // The rare tag's rows are read from the tag index, and each event
+        // they lead to by its row number: not one of the author's other
+        // events is touched.
+        let sql_of = |raw: serde_json::Value| {
+            let filter: Filter = serde_json::from_value(raw).unwrap();
+            db.query_sql(Visibility::Public, &filter, NOW, QueryColumns::Body)
+                .unwrap()
+                .unwrap()
+        };
+        let (sql, values) =
+            sql_of(json!({"authors": [hex(0)], "kinds": [30023], "#d": ["page-7"]}));
+        assert!(sql.contains("FROM tags t CROSS JOIN events e"), "{sql}");
+        let plan = db
+            .with_reader(|conn| Ok(explain(conn, &sql, values)?))
+            .unwrap()
+            .join("\n");
+        assert!(plan.contains("tags_by_time"), "{plan}");
+        assert!(plan.contains("INTEGER PRIMARY KEY (rowid=?)"), "{plan}");
+        assert!(!plan.contains("events_author_kind"), "{plan}");
+        assert!(!plan.contains("events_time"), "{plan}");
+        // The same of the wider shapes: several authors, kinds and values,
+        // merged branch by branch up to `RARE_MERGED_VALUES` values and
+        // read in one scan past it.
+        for (raw, merged) in [
+            (
+                json!({"authors": [hex(0), hex(1)], "kinds": [1, 30023], "#d": ["page-1", "page-2", "second"], "limit": 2}),
+                true,
+            ),
+            (
+                json!({"authors": [hex(0), hex(1)], "kinds": [1, 30023], "#d": pages, "limit": 3}),
+                false,
+            ),
+        ] {
+            let (sql, values) = sql_of(raw.clone());
+            assert_eq!(sql.contains(" UNION "), merged, "{raw}: {sql}");
+            assert_eq!(sql.contains("SELECT DISTINCT"), !merged, "{raw}: {sql}");
+            let plan = db
+                .with_reader(|conn| Ok(explain(conn, &sql, values)?))
+                .unwrap()
+                .join("\n");
+            assert!(plan.contains("tags_by_time"), "{raw}: {plan}");
+            assert!(
+                plan.contains("INTEGER PRIMARY KEY (rowid=?)"),
+                "{raw}: {plan}"
+            );
+            assert!(!plan.contains("events_author_kind"), "{raw}: {plan}");
+            assert!(!plan.contains("events_time"), "{raw}: {plan}");
+            // Neither table is read but by those two seeks.
+            for line in plan.lines() {
+                let table = line.split(' ').nth(1).unwrap_or_default();
+                if table == "t" {
+                    assert!(
+                        line.starts_with("SEARCH t USING COVERING INDEX tags_by_time"),
+                        "{raw}: {plan}"
+                    );
+                }
+                if table == "e" {
+                    assert_eq!(
+                        line, "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                        "{raw}: {plan}"
+                    );
+                }
+            }
+        }
+
+        // Two filters of one shape, one value rare and one common: each
+        // keeps its own SQL, whichever was asked first.
+        for _ in 0..2 {
+            let (rare, _) = sql_of(json!({"authors": [hex(0)], "#t": ["edge"]}));
+            let (common, _) = sql_of(json!({"authors": [hex(0)], "#t": ["past"]}));
+            assert!(rare.contains("FROM tags t CROSS JOIN events e"), "{rare}");
+            assert!(!common.contains("CROSS JOIN"), "{common}");
+            assert!(common.contains("EXISTS(SELECT 1 FROM tags t"), "{common}");
+        }
     }
 
     /// What NIP-01 says the filter selects, computed in Rust from every live
@@ -6898,9 +7772,16 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
             "limit": 10
         }))
         .unwrap();
-        let (sql, values) = build_query(Visibility::Public, &filter, NOW, 10, true)
-            .unwrap()
-            .unwrap();
+        let (sql, values) = build_query(
+            Visibility::Public,
+            &filter,
+            NOW,
+            10,
+            Drive::Rule,
+            QueryColumns::Body,
+        )
+        .unwrap()
+        .unwrap();
         let plan = db
             .with_reader(|conn| Ok(explain(conn, &sql, values)?))
             .unwrap()
@@ -6922,17 +7803,31 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
             "#t": ["common"]
         }))
         .unwrap();
-        let (sql, _) = build_query(Visibility::Public, &no_kind, NOW, 10, true)
-            .unwrap()
-            .unwrap();
+        let (sql, _) = build_query(
+            Visibility::Public,
+            &no_kind,
+            NOW,
+            10,
+            Drive::Rule,
+            QueryColumns::Body,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!sql.contains("tags_by_time") && !sql.contains("FROM tags t CROSS JOIN"));
         // And without authors the same tag is still walked from the tag index.
         let room: Filter =
             serde_json::from_value(serde_json::json!({"kinds":[1],"#t":["common"],"limit":10}))
                 .unwrap();
-        let (sql, _) = build_query(Visibility::Public, &room, NOW, 10, true)
-            .unwrap()
-            .unwrap();
+        let (sql, _) = build_query(
+            Visibility::Public,
+            &room,
+            NOW,
+            10,
+            Drive::Rule,
+            QueryColumns::Body,
+        )
+        .unwrap()
+        .unwrap();
         assert!(sql.contains("FROM tags t CROSS JOIN events e"));
     }
 
@@ -6949,9 +7844,16 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
             serde_json::json!({"#d": rooms, "#t": (0..40).map(|n| format!("t-{n}")).chain(["a".to_owned()]).collect::<Vec<_>>(), "limit": 20}),
         ] {
             let filter: Filter = serde_json::from_value(filter).unwrap();
-            let (sql, values) = build_query(Visibility::Public, &filter, NOW, 20, true)
-                .unwrap()
-                .unwrap();
+            let (sql, values) = build_query(
+                Visibility::Public,
+                &filter,
+                NOW,
+                20,
+                Drive::Rule,
+                QueryColumns::Body,
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(
                 sql.matches("json").count(),
                 1,
@@ -6989,9 +7891,16 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
         let filter: Filter =
             serde_json::from_value(serde_json::json!({"kinds":[1],"#d":["room-1"],"limit":50}))
                 .unwrap();
-        let (sql, values) = build_query(Visibility::Public, &filter, NOW, 50, true)
-            .unwrap()
-            .unwrap();
+        let (sql, values) = build_query(
+            Visibility::Public,
+            &filter,
+            NOW,
+            50,
+            Drive::Rule,
+            QueryColumns::Body,
+        )
+        .unwrap()
+        .unwrap();
         let plan = db
             .with_reader(|conn| Ok(explain(conn, &sql, values)?))
             .unwrap();
@@ -7010,9 +7919,16 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
         let rooms: Filter =
             serde_json::from_value(serde_json::json!({"#d":["room-1","room-2"],"limit":50}))
                 .unwrap();
-        let (sql, values) = build_query(Visibility::Public, &rooms, NOW, 50, true)
-            .unwrap()
-            .unwrap();
+        let (sql, values) = build_query(
+            Visibility::Public,
+            &rooms,
+            NOW,
+            50,
+            Drive::Rule,
+            QueryColumns::Body,
+        )
+        .unwrap()
+        .unwrap();
         let plan = db
             .with_reader(|conn| Ok(explain(conn, &sql, values)?))
             .unwrap()
@@ -7548,6 +8464,40 @@ PRAGMA user_version=2;")).unwrap();
         ));
         found.sort();
         found
+    }
+
+    #[test]
+    fn atomic_pair_rolls_back_the_first_when_the_second_exceeds_quota() {
+        let tmp = TempDir::new().unwrap();
+        let mut db = store(&tmp);
+        let keys = Keys::generate();
+        let pair = [
+            prepared(
+                Visibility::Sheltered,
+                &event(&keys, 1462, NOW, "first", &[]),
+            ),
+            prepared(
+                Visibility::Sheltered,
+                &event(&keys, 1461, NOW, &"x".repeat(16384), &[]),
+            ),
+        ];
+        db.set_byte_ceiling(8192);
+        assert!(matches!(
+            db.put_atomic_pair(&pair),
+            Err(EventStoreError::Full)
+        ));
+        assert_eq!(db.logical_bytes().unwrap(), 0);
+        assert!(all_ids(&db).is_empty());
+        assert_eq!(
+            db.put_prepared_batch(&pair[..1]).pop().unwrap().unwrap(),
+            PutOutcome::Stored
+        );
+        db.set_byte_ceiling(1_000_000);
+        assert_eq!(
+            db.put_atomic_pair(&pair).unwrap(),
+            [PutOutcome::Duplicate, PutOutcome::Stored]
+        );
+        assert_eq!(all_ids(&db).len(), 2);
     }
 
     #[test]
@@ -8553,9 +9503,8 @@ PRAGMA user_version=2;")).unwrap();
             pragma(&default.lock().unwrap(), "cache_size"),
             -i64::from(options.writer_cache_kib)
         );
-        // The profiles' heap caches: the server's from the cache spike
-        // (writer 1 MiB, readers and checkpoint 256 KiB), the phone's as
-        // they were (1 MiB, 512 KiB, 1 MiB).
+        // Both profiles keep 1 MiB for the writer and 256 KiB each for the
+        // readers and checkpointer.
         let phone = StoreOptions::phone();
         assert_eq!(
             (
@@ -8571,9 +9520,11 @@ PRAGMA user_version=2;")).unwrap();
                 phone.reader_cache_kib,
                 phone.checkpoint_cache_kib
             ),
-            (1024, 512, 1024)
+            (1024, 256, 256)
         );
         assert!(phone.mmap_bytes <= options.mmap_bytes);
+        assert_eq!(options.idle_truncate_after, Duration::from_secs(2));
+        assert_eq!(phone.idle_truncate_after, Duration::from_secs(30));
         assert!(!options.warm && !phone.warm);
         assert_eq!(options.mmap_bytes == 0, cfg!(target_pointer_width = "32"));
         // Readers are unmapped by default in both profiles.
@@ -9273,6 +10224,9 @@ PRAGMA user_version=2;")).unwrap();
             serde_json::json!({"#p": [hex(&keys[2])], "#t": ["t-0", "t-2"]}),
             serde_json::json!({"#p": [hex(&keys[1])]}),
             serde_json::json!({"authors": [hex(&keys[0])], "#t": ["t-1", "both"]}),
+            serde_json::json!({"authors": [hex(&keys[0])], "kinds": [30023], "#d": ["post"]}),
+            serde_json::json!({"authors": [hex(&keys[1]), hex(&keys[2])], "#d": ["tied", "gone"], "limit": 2}),
+            serde_json::json!({"authors": [hex(&keys[0])], "#t": (0..=RARE_MERGED_VALUES).map(|n| format!("t-{n}")).collect::<Vec<_>>()}),
             serde_json::json!({"#t": ["long"], "kinds": [30023]}),
             serde_json::json!({"#x": ["nothing"]}),
         ]
@@ -10231,9 +11185,16 @@ PRAGMA user_version=2;")).unwrap();
         let plan_of = |filter: serde_json::Value| {
             let filter: Filter = serde_json::from_value(filter).unwrap();
             let limit = filter.limit.unwrap_or(MAX_QUERY_EVENTS);
-            let (sql, values) = build_query(Visibility::Public, &filter, NOW, limit, true)
-                .unwrap()
-                .unwrap();
+            let (sql, values) = build_query(
+                Visibility::Public,
+                &filter,
+                NOW,
+                limit,
+                Drive::Rule,
+                QueryColumns::Body,
+            )
+            .unwrap()
+            .unwrap();
             db.with_reader(|conn| Ok(explain(conn, &sql, values)?))
                 .unwrap()
                 .join("\n")
@@ -10544,5 +11505,348 @@ PRAGMA user_version=2;")).unwrap();
             .unwrap();
         assert!(again.removed.is_empty());
         assert!(!again.erased, "nothing removed, nothing truncated");
+    }
+
+    /// The plan of `sql` with `values` bound. A connection that plans from
+    /// bound values compiles the statement again once they are bound, so on
+    /// such a connection this is the plan those values chose.
+    fn plan_of(conn: &Connection, sql: &str, values: &[Value]) -> Vec<String> {
+        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        statement
+            .query_map(params_from_iter(values.iter()), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The SQL of every statement `conn` holds prepared, its statement cache
+    /// included.
+    fn prepared_sql(conn: &Connection) -> Vec<String> {
+        let mut found = Vec::new();
+        // SAFETY: the handle is `conn`'s own and outlives the walk; every
+        // statement pointer comes from SQLite's list for that handle, which
+        // nothing changes meanwhile.
+        unsafe {
+            let handle = conn.handle();
+            let mut statement = rusqlite::ffi::sqlite3_next_stmt(handle, std::ptr::null_mut());
+            while !statement.is_null() {
+                let sql = rusqlite::ffi::sqlite3_sql(statement);
+                if !sql.is_null() {
+                    found.push(std::ffi::CStr::from_ptr(sql).to_string_lossy().into_owned());
+                }
+                statement = rusqlite::ffi::sqlite3_next_stmt(handle, statement);
+            }
+        }
+        found
+    }
+
+    /// Two more connections to the store's file: one as SQLite opens it, which
+    /// plans from bound values, and one with stable plans.
+    fn planners(path: &Path) -> (Connection, Connection) {
+        let open = || {
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+        };
+        let (from_values, stable) = (open(), open());
+        stable_plans(&stable).unwrap();
+        (from_values, stable)
+    }
+
+    #[test]
+    fn the_store_connections_keep_stable_plans() {
+        let tmp = TempDir::new().unwrap();
+        let db = store(&tmp);
+        let stable = |conn: &Connection| {
+            conn.db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG)
+                .unwrap()
+        };
+        assert!(stable(&db.lock().unwrap()));
+        assert_eq!(db.readers.len(), READ_CONNECTIONS);
+        for reader in &db.readers {
+            assert!(stable(&reader.lock().unwrap().conn));
+        }
+    }
+
+    #[test]
+    fn a_cached_statement_is_not_compiled_again_when_its_values_change() {
+        use rusqlite::StatementStatus::{RePrepare, Run};
+
+        let tmp = TempDir::new().unwrap();
+        let db = SqliteEventStore::open(&tmp.path().join("history.sqlite"), 100_000_000).unwrap();
+        let keys = [Keys::generate(), Keys::generate(), Keys::generate()];
+        for (scope, event) in &upgrade_corpus(&keys) {
+            db.put(*scope, event, NOW).unwrap();
+        }
+        // One shape, asked with several limits, partitions and times, often
+        // enough that each reader has run it more than once.
+        let filter = |limit: usize| Filter::new().kind(Kind::from(1)).limit(limit);
+        for round in 0..4 {
+            for (scope, limit) in [
+                (Visibility::Public, 3),
+                (Visibility::Sheltered, 34),
+                (Visibility::Public, 1),
+                (Visibility::Sheltered, 128),
+            ] {
+                db.query_stored(scope, &filter(limit), NOW + round).unwrap();
+            }
+        }
+        let (sql, _) = db
+            .query_sql(Visibility::Public, &filter(3), NOW, QueryColumns::Body)
+            .unwrap()
+            .unwrap();
+        for reader in &db.readers {
+            let reader = reader.lock().unwrap();
+            let statement = reader.conn.prepare_cached(&sql).unwrap();
+            assert!(statement.get_status(Run) > 1, "each reader ran it");
+            assert_eq!(statement.get_status(RePrepare), 0);
+        }
+        // The writer's own statements, after the puts above: each was run
+        // for many events, with a partition key and other values that
+        // changed between them.
+        let conn = db.lock().unwrap();
+        let held = prepared_sql(&conn);
+        let mut reused = 0;
+        for sql in &held {
+            let statement = conn.prepare_cached(sql).unwrap();
+            assert!(statement.get_status(Run) > 0, "{sql}");
+            assert_eq!(statement.get_status(RePrepare), 0, "{sql}");
+            reused += usize::from(statement.get_status(Run) > 1);
+        }
+        assert!(reused > 5, "{reused} of {held:?}");
+    }
+
+    /// Stable plans must not be different plans. For every history, merge
+    /// and count statement the query shapes make, and every statement the
+    /// writer and the readers hold after a representative workload, the plan
+    /// SQLite chooses without looking at bound values is the plan it chose
+    /// from them.
+    #[test]
+    fn stable_plans_are_the_plans_bound_values_chose() {
+        use rusqlite::StatementStatus::RePrepare;
+
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("history.sqlite");
+        let db = SqliteEventStore::open(&path, 100_000_000).unwrap();
+        let keys = [Keys::generate(), Keys::generate(), Keys::generate()];
+        let corpus = upgrade_corpus(&keys);
+        for (scope, event) in &corpus {
+            db.put(*scope, event, NOW).unwrap();
+        }
+        db.expire(NOW).unwrap();
+        let filters = upgrade_filters(&keys, &corpus);
+        let (from_values, stable) = planners(&path);
+
+        // The comparison has teeth: the first connection does plan from the
+        // values it is given.
+        let (sql, values) = db
+            .query_sql(
+                Visibility::Public,
+                &Filter::new().limit(3),
+                NOW,
+                QueryColumns::Body,
+            )
+            .unwrap()
+            .unwrap();
+        for (conn, compiled_again) in [(&from_values, true), (&stable, false)] {
+            let mut statement = conn.prepare(&sql).unwrap();
+            statement
+                .query_map(params_from_iter(values.iter()), |_| Ok(()))
+                .unwrap()
+                .for_each(drop);
+            assert_eq!(statement.get_status(RePrepare) > 0, compiled_again);
+        }
+
+        let mut compared = 0;
+        let mut same = |sql: &str, values: &[Value]| {
+            assert_eq!(
+                plan_of(&stable, sql, values),
+                plan_of(&from_values, sql, values),
+                "{sql} {values:?}"
+            );
+            compared += 1;
+        };
+        for scope in [Visibility::Public, Visibility::Sheltered] {
+            for (i, filter) in filters.iter().enumerate() {
+                for columns in [QueryColumns::Body, QueryColumns::Keys] {
+                    if let Some((sql, values)) = db.query_sql(scope, filter, NOW, columns).unwrap()
+                    {
+                        same(&sql, &values);
+                    }
+                }
+                // Driven each way the store's count of a tag's rows may
+                // choose, whichever it chose above for this corpus.
+                let limit = filter.limit.unwrap_or(MAX_QUERY_EVENTS).clamp(1, 128);
+                for drive in [Drive::Rule, Drive::RareTag] {
+                    for columns in [QueryColumns::Body, QueryColumns::Keys] {
+                        if let Some((sql, values)) =
+                            build_query(scope, filter, NOW, limit, drive, columns).unwrap()
+                        {
+                            same(&sql, &values);
+                        }
+                    }
+                }
+                let pair = [filter.clone(), filters[(i + 1) % filters.len()].clone()];
+                for group in [&pair[..1], &pair[..]] {
+                    if let Some((sql, values)) = build_count(scope, group, NOW).unwrap() {
+                        same(&sql, &values);
+                    }
+                }
+                // Through the store as well, so its connections hold what
+                // these shapes prepare.
+                db.query_stored(scope, filter, NOW).unwrap();
+                db.query_stored_any_each(scope, &pair, NOW, &mut |_| true)
+                    .unwrap();
+            }
+        }
+        same(
+            EXPIRE_SQL,
+            &[
+                Value::Integer(NOW as i64),
+                Value::Integer(MAX_EXPIRE_EVENTS as i64),
+            ],
+        );
+
+        // Everything the store's own connections prepared along the way,
+        // with a small and a large number in every place: a limit of one and
+        // a full page, a partition key and a value that is not one.
+        let mut held = prepared_sql(&db.lock().unwrap());
+        for reader in &db.readers {
+            held.extend(prepared_sql(&reader.lock().unwrap().conn));
+        }
+        held.sort();
+        held.dedup();
+        assert!(held.len() > 12, "{held:?}");
+        assert!(
+            held.iter().any(|sql| *sql == RARE_TAG_SQL[0]),
+            "a reader counted a tag's rows"
+        );
+        // The count for every number of values, held or not.
+        for (index, sql) in RARE_TAG_SQL.iter().enumerate() {
+            let mut values = vec![Value::Integer(0), Value::Text("t".into())];
+            values.extend((0..=index).map(|n| Value::Text(format!("t-{n}"))));
+            values.push(Value::Integer(RARE_TAG_ROWS as i64 + 1));
+            same(sql, &values);
+        }
+        for sql in &held {
+            let count = stable.prepare(sql).unwrap().parameter_count();
+            for number in [1, MAX_QUERY_EVENTS as i64] {
+                same(sql, &vec![Value::Integer(number); count]);
+            }
+        }
+        assert!(compared > 150, "{compared}");
+    }
+
+    #[test]
+    fn only_batches_of_ordinary_events_journal_in_memory() {
+        let tmp = TempDir::new().unwrap();
+        let db = SqliteEventStore::open(&tmp.path().join("journal.sqlite"), 100_000_000).unwrap();
+        let key = Keys::generate();
+        let in_memory = |db: &SqliteEventStore| db.memory_journals.load(AtomicOrdering::SeqCst);
+        // What the next transaction on the writer would use: 0 is SQLite's
+        // default, 2 is memory.
+        let resting = |db: &SqliteEventStore| -> i64 {
+            db.lock()
+                .unwrap()
+                .query_row("PRAGMA temp_store", [], |row| row.get(0))
+                .unwrap()
+        };
+        let stored = |results: Vec<PutResult>| {
+            results
+                .iter()
+                .all(|result| matches!(result, Ok(PutOutcome::Stored)))
+        };
+        assert_eq!(resting(&db), 0);
+
+        let ordinary = notes(&key, 3, "ordinary");
+        let batch: Vec<PreparedPut> = ordinary
+            .iter()
+            .map(|e| prepared(Visibility::Public, e))
+            .collect();
+        assert!(stored(db.put_prepared_batch(&batch)));
+        assert_eq!(in_memory(&db), 1);
+        assert_eq!(resting(&db), 0, "the setting does not outlive its batch");
+
+        // Every indexed tag costs pages of its own: up to the bound in
+        // memory, past it SQLite's default.
+        let topics = |count: usize| -> Vec<Vec<String>> {
+            (0..count).map(|n| tag("t", format!("topic-{n}"))).collect()
+        };
+        let edge = event(&key, 1, NOW - 30, "edge", &topics(MEMORY_JOURNAL_TAGS));
+        let wide = event(&key, 1, NOW - 20, "wide", &topics(MEMORY_JOURNAL_TAGS + 1));
+        db.put(Visibility::Public, &edge, NOW).unwrap();
+        assert_eq!(in_memory(&db), 2);
+        db.put(Visibility::Public, &wide, NOW).unwrap();
+        assert_eq!(in_memory(&db), 2);
+
+        // What an event replaces is removed in its own savepoint. A short
+        // event that replaces a version with many tags keeps the default;
+        // one that replaces a short version does not need to.
+        let article = |at: u64, tags: usize| {
+            let mut all = vec![tag("d", "article")];
+            all.extend(topics(tags));
+            event(&key, 30023, at, "article", &all)
+        };
+        db.put(
+            Visibility::Public,
+            &article(NOW - 19, MEMORY_JOURNAL_TAGS + 1),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(in_memory(&db), 2, "a wide event");
+        db.put(Visibility::Public, &article(NOW - 18, 1), NOW)
+            .unwrap();
+        assert_eq!(in_memory(&db), 2, "a short event replacing a wide one");
+        db.put(Visibility::Public, &article(NOW - 17, 2), NOW)
+            .unwrap();
+        assert_eq!(in_memory(&db), 3, "a short event replacing a short one");
+        // The other partition's version at that coordinate is not this
+        // event's to replace.
+        db.put(
+            Visibility::Sheltered,
+            &article(NOW - 16, MEMORY_JOURNAL_TAGS + 1),
+            NOW,
+        )
+        .unwrap();
+        db.put(Visibility::Public, &article(NOW - 15, 3), NOW)
+            .unwrap();
+        assert_eq!(in_memory(&db), 4);
+
+        // A deletion can remove any number of events, so its batch keeps the
+        // default, and so does the ordinary event beside it.
+        let beside = event(&key, 1, NOW - 10, "beside a deletion", &[]);
+        let removal = event(&key, 5, NOW - 5, "", &[tag("e", ordinary[0].id.to_hex())]);
+        let batch = [
+            prepared(Visibility::Public, &beside),
+            prepared(Visibility::Public, &removal),
+        ];
+        assert!(stored(db.put_prepared_batch(&batch)));
+        assert_eq!(in_memory(&db), 4);
+        assert_eq!(resting(&db), 0);
+
+        // An event refused part way is still undone alone from a journal
+        // held in memory.
+        let mut small = SqliteEventStore::open(&tmp.path().join("small.sqlite"), 6_000).unwrap();
+        let fits = event(&key, 1, NOW - 4, "fits", &[]);
+        let too_much = event(&key, 1, NOW - 3, &"x".repeat(4_000), &[]);
+        let also_fits = event(&key, 1, NOW - 2, "also fits", &[]);
+        let batch = [
+            prepared(Visibility::Public, &fits),
+            prepared(Visibility::Public, &too_much),
+            prepared(Visibility::Public, &also_fits),
+        ];
+        let results = small.put_prepared_batch(&batch);
+        assert_eq!(in_memory(&small), 1);
+        assert!(matches!(results[0], Ok(PutOutcome::Stored)), "{results:?}");
+        assert!(
+            matches!(results[1], Err(EventStoreError::Full)),
+            "{results:?}"
+        );
+        assert!(matches!(results[2], Ok(PutOutcome::Stored)), "{results:?}");
+        small.set_byte_ceiling(100_000_000);
+        assert_eq!(
+            ids(&small, Visibility::Public, Filter::new(), NOW),
+            vec![also_fits.id.to_hex(), fits.id.to_hex()]
+        );
     }
 }

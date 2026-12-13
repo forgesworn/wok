@@ -4,6 +4,8 @@ Wok is a Nostr relay core in Rust. It is being moved out of the Bothy node,
 where it was built as Bothy's event shelter, so that other applications can
 run the same relay.
 
+**Needs:** Rust 1.89+ and a machine you run. A LAN or the internet, as the operator chooses, for WebSocket clients. Nostr keys for NIP-42 auth. No money.
+
 The `wok-store` crate holds the storage half and, since 0.3.0, the session
 engine that serves clients from it.
 
@@ -31,9 +33,10 @@ The `wok-ws` crate, since 0.4.0, carries those frames over WebSockets.
   out unbound axum routers: a public one, which also serves the NIP-11 relay
   information document, and a sheltered one, which serves that document only
   if asked to and then says every read and write needs NIP-42. Each
-  connection's writes are
-  pipelined to the writer and answered in order, live events follow their
-  own `OK`, and a closing connection answers every frame it has read.
+  connection's writes are pipelined to the writer and answered as they
+  land, usually in the order sent, which is not promised. A connection's
+  own events come back live only after their `OK`, and a closing connection
+  answers every frame it has read.
 - **Admission.** The sheltered router is built only with an `Admission`,
   which decides from the request's extensions (an authenticated peer, a
   connecting address) whether a connection may open, and holds what it
@@ -49,9 +52,24 @@ door (`Admission`), and it binds the listeners itself. Every operation asks
 again, so a withdrawn key or scope stops working at once.
 
 The `wokd` crate, since 0.5.0, is a program built on them: a members-only
-relay that its operator runs for one group, with a removal command for that
-operator. Whoever runs an instance operates it; see
+relay that its operator runs for one group, with full-access keepers and their
+signed, room-scoped guests, plus a removal command for that operator. Whoever
+runs an instance operates it; see
 [`crates/wokd/README.md`](crates/wokd/README.md).
+
+The `wok-roomd` crate, since 0.7.0, is a second program, built on the store
+alone: a room relay for a node that hosts several rooms under a supervisor. Each room has a
+database of its own. A supervisor on the same machine says, over a private
+Unix socket, which devices are admitted and when a room is purged. An ask
+door takes sealed requests for a room's inviter from keys that have not been
+admitted. It runs on Unix-like systems only; see
+[`crates/wok-roomd/README.md`](crates/wok-roomd/README.md).
+
+## Embed Wok in a Rust application
+
+The [embedding examples](examples/embedding/README.md) show how to use the
+SQLite store on its own and how to add a sheltered relay to an existing Axum
+application. CI builds and runs both from a separate Cargo workspace.
 
 ## Storage compatibility
 
@@ -74,10 +92,18 @@ behaviour.
 
 ## Performance
 
-The store has been benchmarked, including against another relay
-implementation, but only inside Bothy and with Bothy's relay on top. Those results have not yet been reproduced from
-this repository, and no performance claim is made for Wok itself until they
-are.
+The unpublished `wok-bench` tool times storage, in-process sessions and
+WebSocket relays. Use `--profile phone` in its local scenarios to exercise
+the mobile store settings.
+
+For a relay comparison, seed both stores with the signed corpus from
+`wok-bench relay export`. Run `wok-bench relay query --input corpus.jsonl
+--url <relay-url> --set overlap` on each relay. The overlapping filters
+return the same page as `--set authors_kinds`. Compare both the event
+counts and `id_set_digest` before comparing times. For write load alongside
+history, use `relay write --rate` with `--readers`, `--read-rate`,
+`--read-set overlap` and the same corpus. Record the build, authentication
+settings and transport for each run.
 
 ## Build and test
 

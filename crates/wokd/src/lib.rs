@@ -1,11 +1,11 @@
 //! `wokd`: a members-only Nostr relay built on Wok.
 //!
-//! One server is one group. The operator lists the group's public keys; each
-//! connection must authenticate (NIP-42) as one of them before it may read,
-//! write, count or reconcile anything, and every member reads everything the
-//! group has stored. There is no open mode. Only the sheltered door is
-//! served, and the listener binds to loopback unless the operator says
-//! otherwise.
+//! One server is one group. The operator lists its keeper keys; each connection
+//! must authenticate (NIP-42) as a keeper or as a guest holding a signed room
+//! scope before it may read, write, count or reconcile anything. Keepers read
+//! everything; guests only their granted rooms and kinds. There is no open
+//! mode. Only the sheltered door is served, and the listener binds to loopback
+//! unless the operator says otherwise.
 //!
 //! Membership is read from the configuration at start, and again whenever
 //! [`serve`] is handed a reloaded configuration (the binary reloads on
@@ -13,6 +13,9 @@
 //! every other setting takes a restart. Several groups means one instance
 //! each.
 
+mod authority;
+
+use authority::RoomAuthority;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -30,7 +33,7 @@ use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, watch};
 use url::Url;
-use wok_store::relay::{EventRelay, KeeperAccess};
+use wok_store::relay::{AuthorityEvents, EventRelay, GuestAuthority, KeeperAccess};
 use wok_store::{SqliteEventStore, StoreOptions, Visibility};
 use wok_ws::{Admission, Admitted, Door, PATH, Timings};
 
@@ -65,6 +68,21 @@ pub const RELAY_INFORMATION: bool = true;
 /// it, when it builds its runtime; [`run`] and [`serve`] use whatever
 /// runtime calls them.
 pub const WORKERS: usize = 2;
+
+/// The most threads the runtime's blocking pool may hold. Each EVENT frame's
+/// signature check runs there, and so does every store and authority step
+/// under one of the doors' work or read permits. tokio's own limit is 512,
+/// and a burst of writes from every connection used to grow the pool towards
+/// one thread per frame in flight: a burst from 24 connections left 81 to 121
+/// threads and 8.8 to 10.4 MB of heap, against 13 threads and 6.8 to 7.4 MB
+/// with this limit, at no loss of throughput (measured on 24 November 2026).
+/// A check that finds no free thread waits its turn in the pool's queue. Like
+/// [`WORKERS`], only the `wokd` binary applies it.
+pub const BLOCKING_THREADS: usize = 8;
+
+// Every work and read permit can be in use and still leave threads for
+// signature checks.
+const _: () = assert!(BLOCKING_THREADS > wok_ws::WORK_PERMITS + wok_ws::READ_PERMITS);
 
 /// The writer connection's page cache, in KiB: a quarter of
 /// [`StoreOptions::server`]'s. The relay's other store settings are the
@@ -412,6 +430,8 @@ pub enum RunError {
     Lock(std::io::Error),
     #[error("could not open the event store: {0}")]
     Store(String),
+    #[error("could not open the room authority: {0}")]
+    Authority(String),
     #[error("the server stopped: {0}")]
     Serve(std::io::Error),
 }
@@ -519,6 +539,14 @@ pub async fn serve(
     .map_err(|error| RunError::Store(error.to_string()))?
     .map_err(|error| RunError::Store(error.to_string()))?;
     let members = Arc::new(Members::new(config.members.iter().copied()));
+    let authority = Arc::new(
+        RoomAuthority::open(
+            &config.data_dir.join("room-authority.sqlite"),
+            config.url.to_string(),
+            Arc::clone(&members),
+        )
+        .map_err(|error| RunError::Authority(error.to_string()))?,
+    );
     let running = config.clone();
     // A non-member's refused AUTH is final, and so is one that names another
     // relay URL than `url`: a stock client would otherwise be sent a fresh
@@ -528,6 +556,8 @@ pub async fn serve(
             Arc::new(store),
             Arc::clone(&members) as Arc<dyn KeeperAccess>,
         )
+        .with_guest_authority(Arc::clone(&authority) as Arc<dyn GuestAuthority>)
+        .with_authority_events(authority as Arc<dyn AuthorityEvents>)
         .with_final_access_refusal()
         .with_final_url_refusal(),
     );
@@ -775,6 +805,24 @@ mod tests {
 
     fn npub(keys: &Keys) -> String {
         keys.public_key().to_bech32().unwrap()
+    }
+
+    /// `wokd`'s manifest names `secp256k1` only to turn on its small tables.
+    /// That reaches the signature checks while the build holds one copy of
+    /// the crate. If `nostr` moves to another version, the feature lands on
+    /// a copy nothing links and the tables are full-size again, silently.
+    #[test]
+    fn the_small_tables_are_asked_of_the_only_secp256k1_in_the_build() {
+        // By line: a Windows checkout may end each line with a carriage
+        // return, which `lines` drops.
+        let lock = include_str!("../../../Cargo.lock");
+        assert_eq!(
+            lock.lines()
+                .filter(|line| *line == "name = \"secp256k1\"")
+                .count(),
+            1,
+            "one secp256k1: move the version in wokd's manifest with nostr's"
+        );
     }
 
     fn file(members: &str, extra: &str) -> String {

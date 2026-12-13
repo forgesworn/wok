@@ -19,7 +19,7 @@ use axum::Router;
 use axum::extract::{
     State, WebSocketUpgrade,
     ws::rejection::WebSocketUpgradeRejection,
-    ws::{CloseFrame, Message, WebSocket},
+    ws::{CloseFrame, Message, Utf8Bytes, WebSocket},
 };
 use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -32,8 +32,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use url::Url;
 use wok_store::relay::{
-    EventRelay, Handled, LiveReceiver, LiveRecvError, MAX_RELAY_FRAME_BYTES, PendingWrite,
-    PreparedFrame, RelaySession, WriteCancel, WriteTicket, frame_may_subscribe,
+    EventRelay, Handled, LiveEvent, LiveReceiver, LiveRecvError, MAX_RELAY_FRAME_BYTES,
+    PendingWrite, PreparedFrame, RelaySession, WriteCancel, WriteTicket, frame_may_subscribe,
 };
 use wok_store::{MAX_EXPIRE_EVENTS, Visibility};
 
@@ -55,6 +55,13 @@ pub const WORK_PERMITS: usize = 2;
 /// behind each other for a permit. COUNT and negentropy stay on the work
 /// permits, and share the store's read connections with REQs.
 pub const READ_PERMITS: usize = 2;
+
+/// History pages that can be waiting for a socket to take them, across the
+/// doors. Each reserves enough room for one full REQ reply. The public door
+/// has a smaller share, so stalled public readers leave room for sheltered
+/// requests.
+const HISTORY_PAGES: usize = 4;
+const PUBLIC_HISTORY_PAGES: usize = 2;
 
 /// Connections across both doors, and the public door's share of them.
 const CONNECTIONS: usize = 32;
@@ -152,8 +159,8 @@ impl Admitted {
     }
 }
 
-/// One relay's doors: the routers, and the connection, work and read budgets
-/// they share. Cloning shares the budgets.
+/// One relay's doors and their shared connection, work, read and history
+/// budgets. Cloning shares the budgets.
 #[derive(Clone)]
 pub struct Door {
     relay: Arc<EventRelay>,
@@ -162,6 +169,8 @@ pub struct Door {
     work: Arc<Semaphore>,
     public_work: Arc<Semaphore>,
     reads: Arc<Semaphore>,
+    history_pages: Arc<Semaphore>,
+    public_history_pages: Arc<Semaphore>,
     stop: Arc<tokio::sync::watch::Sender<bool>>,
     timings: Timings,
 }
@@ -179,6 +188,8 @@ impl Door {
             work: Arc::new(Semaphore::new(WORK_PERMITS)),
             public_work: Arc::new(Semaphore::new(PUBLIC_WORK_PERMITS)),
             reads: Arc::new(Semaphore::new(READ_PERMITS)),
+            history_pages: Arc::new(Semaphore::new(HISTORY_PAGES)),
+            public_history_pages: Arc::new(Semaphore::new(PUBLIC_HISTORY_PAGES)),
             stop: Arc::new(tokio::sync::watch::channel(false).0),
             timings,
         }
@@ -200,6 +211,17 @@ impl Door {
     pub fn with_work_limits(mut self, shared: usize, public: usize) -> Self {
         self.work = Arc::new(Semaphore::new(shared));
         self.public_work = Arc::new(Semaphore::new(public));
+        self
+    }
+
+    /// Replace the history reply budget. Each slot allows up to
+    /// [`wok_store::relay::MAX_REQ_REPLY_BYTES`] of EVENT frames from one REQ.
+    /// The defaults are four pages across the doors and two from the public
+    /// door. Call before building routers. A smaller value lets an embedded
+    /// host trade concurrent catch-up pages for a lower memory ceiling.
+    pub fn with_history_limits(mut self, shared: usize, public: usize) -> Self {
+        self.history_pages = Arc::new(Semaphore::new(shared));
+        self.public_history_pages = Arc::new(Semaphore::new(public));
         self
     }
 
@@ -512,24 +534,7 @@ async fn apply_on<T: Send + 'static>(
     state: &SocketState,
     f: impl FnOnce(&mut RelaySession) -> T + Send + 'static,
 ) -> Option<(RelaySession, T)> {
-    // Acquire the public allowance first, so queued public work cannot hold
-    // the permits reserved for private operations and expiry sweeps.
-    let permits = timeout(IO_TIMEOUT, async {
-        let public = if state.visibility == Visibility::Public {
-            Some(
-                Arc::clone(&state.door.public_work)
-                    .acquire_owned()
-                    .await
-                    .ok()?,
-            )
-        } else {
-            None
-        };
-        let shared = Arc::clone(pool).acquire_owned().await.ok()?;
-        Some((public, shared))
-    })
-    .await
-    .ok()??;
+    let permits = turn_permits(state.visibility, pool, &state.door.public_work).await?;
     tokio::task::spawn_blocking(move || {
         let _permits = permits;
         let replies = f(&mut session);
@@ -537,6 +542,28 @@ async fn apply_on<T: Send + 'static>(
     })
     .await
     .ok()
+}
+
+type TurnPermits = (Option<OwnedSemaphorePermit>, OwnedSemaphorePermit);
+
+async fn turn_permits(
+    visibility: Visibility,
+    shared: &Arc<Semaphore>,
+    public: &Arc<Semaphore>,
+) -> Option<TurnPermits> {
+    // Acquire the public allowance first so queued public work cannot take
+    // the capacity reserved for sheltered operations.
+    timeout(IO_TIMEOUT, async {
+        let public = if visibility == Visibility::Public {
+            Some(Arc::clone(public).acquire_owned().await.ok()?)
+        } else {
+            None
+        };
+        let shared = Arc::clone(shared).acquire_owned().await.ok()?;
+        Some((public, shared))
+    })
+    .await
+    .ok()?
 }
 
 /// A prepared frame, with the event store write taken out from behind the
@@ -550,9 +577,20 @@ async fn handle_prepared(
     session: RelaySession,
     state: &SocketState,
     prepared: PreparedFrame,
+    history_page: &mut Option<Arc<TurnPermits>>,
 ) -> Result<Option<(RelaySession, (Vec<String>, bool))>, Closing> {
     if prepared.is_req_frame() {
-        return stream_request(socket, session, state, prepared).await;
+        if state.visibility == Visibility::Public || session.is_authenticated() {
+            let permits = turn_permits(
+                state.visibility,
+                &state.door.history_pages,
+                &state.door.public_history_pages,
+            )
+            .await
+            .ok_or(BUSY)?;
+            *history_page = Some(Arc::new(permits));
+        }
+        return stream_request(socket, session, state, prepared, history_page.clone()).await;
     }
     let Some((session, handled)) =
         apply(session, state, move |s| s.begin_prepared(prepared, now())).await
@@ -607,10 +645,14 @@ async fn stream_request(
     session: RelaySession,
     state: &SocketState,
     prepared: PreparedFrame,
+    history_page: Option<Arc<TurnPermits>>,
 ) -> Result<Option<(RelaySession, (Vec<String>, bool))>, Closing> {
     let sheltered = state.visibility == Visibility::Sheltered;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let query = apply_on(&state.door.reads, session, state, move |s| {
+        // A disconnected peer may leave a blocking query finishing. Keep
+        // its budget until the producer drops the last of its reply.
+        let _history_page = history_page;
         if sheltered && !s.can_read_live(now()) {
             return s.begin_prepared(prepared, now());
         }
@@ -842,6 +884,33 @@ impl InFlight {
         }
     }
 
+    /// The replies of every write that has already landed, without waiting
+    /// for one that has not, in the order this connection learns of them:
+    /// usually the order sent, which nothing here promises. No more than the
+    /// connection has in flight, so the batch is bounded by the cap.
+    fn landed(&mut self) -> Vec<String> {
+        let mut replies = Vec::new();
+        // Tokio can make an already answered oneshot yield when the task's
+        // cooperative budget runs out. Treating that as an outstanding write
+        // lets the event overtake its OK. Only this bounded, non-blocking
+        // drain may finish the turn without spending further budget.
+        while let Some(Some(more)) = tokio::task::unconstrained(self.next()).now_or_never() {
+            replies.extend(more);
+        }
+        replies
+    }
+
+    /// [`Self::next`], and with it every write that has landed by then. A
+    /// commit answers its whole batch at once, so a connection that pipelined
+    /// several events into it gets their `OK`s in one write to the socket
+    /// rather than one each. Nothing is held back to make a batch: the wait
+    /// is for the first reply only.
+    async fn next_batch(&mut self) -> Option<Vec<String>> {
+        let mut replies = self.next().await?;
+        replies.extend(self.landed());
+        Some(replies)
+    }
+
     /// Take back every write that no batch has yet, because this connection's
     /// authority has gone. Each is answered as cancelled, through the usual
     /// wait; one already in a batch commits, and the writer re-checks its
@@ -886,6 +955,58 @@ impl InFlight {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the fallback stays inline to avoid allocating for each frame"
+)]
+enum PreparedTurn {
+    Frame(PreparedFrame),
+    Event(Handled),
+}
+
+/// Verify the event before taking a work permit. If a permit is ready,
+/// prepare the write on this worker. A busy door queues the verified frame
+/// for a permit on its connection task, with no blocking thread waiting.
+async fn prepare_turn(
+    mut session: RelaySession,
+    text: Utf8Bytes,
+    state: &SocketState,
+) -> Option<(RelaySession, PreparedTurn)> {
+    if !PreparedFrame::is_event_frame(text.as_str()) {
+        return Some((
+            session,
+            PreparedTurn::Frame(PreparedFrame::parse_ref(text.as_str())),
+        ));
+    }
+    let work = Arc::clone(&state.door.work);
+    let public =
+        (state.visibility == Visibility::Public).then(|| Arc::clone(&state.door.public_work));
+    tokio::task::spawn_blocking(move || {
+        let frame = PreparedFrame::parse_ref(text.as_str());
+        drop(text);
+        let turn = if let Some(replies) = session.refuse_unverified(&frame) {
+            PreparedTurn::Event(Handled::Replies(replies))
+        } else if frame.is_event()
+            && let Ok(_public) = public.as_ref().map(|pool| pool.try_acquire()).transpose()
+            && let Ok(_work) = work.try_acquire()
+        {
+            PreparedTurn::Event(session.begin_prepared(frame, now()))
+        } else {
+            PreparedTurn::Frame(frame)
+        };
+        (session, turn)
+    })
+    .await
+    .ok()
+}
+
+fn enqueue_event(in_flight: &mut InFlight, handled: Handled) -> Vec<String> {
+    match handled {
+        Handled::Replies(replies) => replies,
+        Handled::Write(write) => in_flight.begin(write),
+    }
+}
+
 /// An EVENT frame that passed the cheap checks: its authority checks and
 /// `PreparedPut` run in frame order under a permit, then the write is queued
 /// and the connection goes on reading. Its `OK` is sent when the commit lands.
@@ -897,39 +1018,76 @@ async fn begin_write(
 ) -> Option<(RelaySession, (Vec<String>, bool))> {
     let (session, handled) =
         apply(session, state, move |s| s.begin_prepared(prepared, now())).await?;
-    let replies = match handled {
-        Handled::Replies(replies) => replies,
-        Handled::Write(write) => in_flight.begin(write),
-    };
-    Some((session, (replies, false)))
+    Some((session, (enqueue_event(in_flight, handled), false)))
 }
 
-/// Wait for every write this connection has in flight, sending each `OK` as
-/// it lands.
+/// Wait for every write this connection has in flight, sending the `OK`s as
+/// they land: those that land together go out together.
 async fn settle(
     socket: &mut WebSocket,
     state: &SocketState,
     mut session: RelaySession,
     in_flight: &mut InFlight,
 ) -> Result<RelaySession, Closing> {
-    while let Some(replies) = in_flight.next().await {
+    while let Some(replies) = in_flight.next_batch().await {
         session = deliver(socket, state, session, replies).await?;
     }
     Ok(session)
 }
 
-/// Send the `OK` of every write that has already landed, without waiting for
-/// one that has not.
+/// Send the `OK` of every write that has already landed, in one batch,
+/// without waiting for one that has not.
 async fn drain_landed(
     socket: &mut WebSocket,
     state: &SocketState,
-    mut session: RelaySession,
+    session: RelaySession,
     in_flight: &mut InFlight,
 ) -> Result<RelaySession, Closing> {
-    while let Some(Some(replies)) = in_flight.next().now_or_never() {
-        session = deliver(socket, state, session, replies).await?;
+    let replies = in_flight.landed();
+    deliver(socket, state, session, replies).await
+}
+
+/// The most live events one write to a subscriber carries. An event that
+/// matches none of the connection's subscriptions adds no bytes, so this is
+/// what ends a turn spent on a queue of them.
+const LIVE_BATCH_EVENTS: usize = 64;
+
+/// The frame bytes past which a live batch takes no further event: what the
+/// socket's write buffer holds before it is written out. A batch is then one
+/// write as a rule, holds at most this and one event's frames, and asks no
+/// more of a slow peer within one deadline than a page of history does.
+const LIVE_BATCH_BYTES: usize = WS_WRITE_BUFFER_BYTES;
+
+/// The frames of the live events one write carries. The writer announces a
+/// whole commit at once, so a subscriber's queue holds several events
+/// together; each used to be taken, matched and flushed on its own. Eight
+/// subscribers to 24,000 pipelined events took about 12,300 writes between
+/// them where they took 192,000 (Linux arm64, 25 November 2026).
+#[derive(Default)]
+struct LiveBatch {
+    events: usize,
+    bytes: usize,
+    replies: Vec<String>,
+}
+
+impl LiveBatch {
+    /// Add the frames one event made, which may be none.
+    fn push(&mut self, replies: Vec<String>) {
+        self.events += 1;
+        self.bytes += replies.iter().map(String::len).sum::<usize>();
+        self.replies.extend(replies);
     }
-    Ok(session)
+
+    /// The event queued next, if the batch has room for one and one is
+    /// queued. Nothing is taken that the batch will not carry. A queue that
+    /// has lagged or closed yields none either: the next `recv` says which,
+    /// once what was taken has been sent.
+    fn next(&self, live: &mut LiveReceiver) -> Option<LiveEvent> {
+        if self.events >= LIVE_BATCH_EVENTS || self.bytes >= LIVE_BATCH_BYTES {
+            return None;
+        }
+        live.try_recv().ok()
+    }
 }
 
 /// Put replies on the wire. A sheltered connection's authority is checked
@@ -1154,7 +1312,7 @@ async fn close_connection(socket: &mut WebSocket, closing: Closing, in_flight: &
     let _ = timeout(CLOSE_GRACE, async {
         let deadline = tokio::time::Instant::now() + CLOSE_PENDING_WAIT;
         while !in_flight.is_empty() {
-            match tokio::time::timeout_at(deadline, in_flight.next()).await {
+            match tokio::time::timeout_at(deadline, in_flight.next_batch()).await {
                 Ok(Some(replies)) => {
                     if send(socket, replies).await.is_err() {
                         return;
@@ -1261,6 +1419,9 @@ async fn serve_connected(
         });
         // Set when this turn found the connection's authority gone.
         let mut authority_lost = false;
+        // The socket holds this until every frame of the page has been
+        // sent, including a buffered page returned by the blocking task.
+        let mut history_page = None;
         let result = tokio::select! {
             // At the cap the socket is not read: backpressure to the peer.
             incoming=socket.recv(), if in_flight.has_room() =>{
@@ -1275,30 +1436,21 @@ async fn serve_connected(
                         if !session.admit_frame(now()) {
                             Some((session, (vec!["[\"NOTICE\",\"rate-limited: slow down\"]".into()], true)))
                         } else {
-                            // Parse and verify before taking a work permit: a forged
-                            // or malformed event costs no permit and no store time,
-                            // and verification of different connections' events
-                            // runs in parallel.
-                            let text = text.as_str().to_owned();
-                            let prepared = if PreparedFrame::is_event_frame(&text) {
-                                match tokio::task::spawn_blocking(move || PreparedFrame::parse(text)).await {
-                                    Ok(prepared) => prepared,
-                                    Err(_) => return BUSY,
-                                }
-                            } else {
-                                PreparedFrame::parse(text)
+                            let Some((session, turn)) = prepare_turn(session, text, state).await else {
+                                return BUSY;
                             };
-                            match session.refuse_unverified(&prepared) {
-                                Some(replies) => Some((session, (replies, false))),
-                                // An EVENT is queued and the next frame read at once.
-                                None if prepared.is_event() => {
+                            match turn {
+                                PreparedTurn::Event(handled) => {
+                                    Some((session, (enqueue_event(in_flight, handled), false)))
+                                }
+                                // The blocking worker could not acquire the
+                                // work permit. Queue in the ordinary path.
+                                PreparedTurn::Frame(prepared) if prepared.is_event() => {
                                     begin_write(session, state, prepared, in_flight).await
                                 }
-                                // Anything else runs after this connection's own
-                                // writes have landed and been answered, so a REQ
-                                // after an EVENT sees it, as when each frame was
-                                // finished before the next was read.
-                                None => {
+                                // Other frames run after this connection's
+                                // pending writes have landed and been answered.
+                                PreparedTurn::Frame(prepared) => {
                                     let mut session = match settle(socket, state, session, in_flight).await {
                                         Ok(session) => session,
                                         Err(closing) => return closing,
@@ -1308,7 +1460,7 @@ async fn serve_connected(
                                     // no work permit and no blocking hop.
                                     match session.try_close(&prepared) {
                                         Some(replies) => Some((session, (replies, false))),
-                                        None => match handle_prepared(socket, session, state, prepared).await {
+                                        None => match handle_prepared(socket, session, state, prepared, &mut history_page).await {
                                             Ok(outcome) => outcome,
                                             Err(closing) => return closing,
                                         },
@@ -1350,23 +1502,42 @@ async fn serve_connected(
                         live = None;
                         continue;
                     },
-                    // On this task, with no permit: a filter match and a splice,
-                    // unless a guest's verdict has to be refreshed first.
+                    // On this task, with no permit: a filter match and a splice
+                    // for each event, unless a guest's verdict has to be
+                    // refreshed first. The events queued behind this one go out
+                    // in the same write, in the order they were queued.
                     Ok(event)=>{
+                        let mut batch = LiveBatch::default();
+                        let mut next = Some(event);
+                        while let Some(event) = next.take() {
+                            let replies = match session.try_on_live(&event, now()) {
+                                Some(replies) => replies,
+                                None => {
+                                    let Some((refreshed, replies)) =
+                                        apply(session, state, move |s| s.on_live(&event, now())).await
+                                    else {
+                                        return BUSY;
+                                    };
+                                    session = refreshed;
+                                    replies
+                                }
+                            };
+                            batch.push(replies);
+                            next = live.as_mut().and_then(|live| batch.next(live));
+                        }
                         // The writer answers a batch before it announces it, so
-                        // an OK for this connection's own event has landed by now:
-                        // send it first, and the connection never sees its own
-                        // event live ahead of its OK.
+                        // the OK for any of this connection's own events taken
+                        // above had landed before the event was queued. The OKs
+                        // are taken only now, after the last event, and sent
+                        // first: the connection never sees its own event live
+                        // ahead of its OK.
                         if !in_flight.is_empty() {
                             session = match drain_landed(socket, state, session, in_flight).await {
                                 Ok(session) => session,
                                 Err(closing) => return closing,
                             };
                         }
-                        match session.try_on_live(&event, now()) {
-                            Some(replies) => Some((session, (replies, false))),
-                            None => apply(session, state, move |s| (s.on_live(&event, now()), false)).await,
-                        }
+                        Some((session, (batch.replies, false)))
                     },
                     Err(LiveRecvError::Lagged)=>{
                         return send(socket,vec!["[\"NOTICE\",\"rate-limited: reader fell behind; reconnect and query again\"]".into()]).await.err().unwrap_or(LAGGED);
@@ -1374,7 +1545,7 @@ async fn serve_connected(
                     Err(LiveRecvError::Closed)=>return NORMAL,
                 }
             },
-            landed = in_flight.next(), if in_flight.waiting() => {
+            landed = in_flight.next_batch(), if in_flight.waiting() => {
                 Some((session, (landed.unwrap_or_default(), false)))
             },
             _ = authority_changes.changed(), if state.visibility == Visibility::Sheltered => {
@@ -1445,6 +1616,7 @@ async fn serve_connected(
             Ok(session) => session,
             Err(closing) => return closing,
         };
+        drop(history_page);
         if close_after_reply {
             return POLICY;
         }
@@ -2750,6 +2922,9 @@ mod tests {
             send_frame(&mut keeper, json!(["EVENT", e])).await;
             assert_eq!(receive(&mut keeper).await[2], true);
         }
+        // The writer answers before it announces: until the last event is
+        // announced, the REQ below would also get it live after its EOSE.
+        routes.relay.flush();
         send_frame(&mut keeper, json!(["REQ", "page", {"kinds": [1]}])).await;
         let mut times = Vec::new();
         loop {
@@ -3064,6 +3239,53 @@ mod tests {
         task.abort();
     }
 
+    #[tokio::test]
+    async fn pending_history_capacity_does_not_pin_a_reader_or_block_a_write() {
+        let tmp = TempDir::new().unwrap();
+        let key = Keys::generate();
+        let door = routes(&tmp, &key).with_history_limits(1, 1);
+        let (url, task) = listen(&door, Visibility::Sheltered).await;
+        let mut reader = connect(&url, Some(&key)).await;
+        let mut publisher = connect(&url, Some(&key)).await;
+        let stored = event(&key, 1, now(), "history", vec![]);
+        send_frame(&mut publisher, json!(["EVENT", stored])).await;
+        assert_eq!(receive(&mut publisher).await[2], true);
+        // The writer answers before it announces. Until the announcement,
+        // a REQ that attaches would queue the stored event live as well, and
+        // send it again after the EOSE.
+        door.relay.flush();
+
+        let page = door.history_pages.acquire().await.unwrap();
+        reader
+            .send(ClientMessage::Text(
+                r#"["\u0052\u0045\u0051","waiting",{"kinds":[1]},{"kinds":[1],"limit":1}]"#.into(),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(100), reader.next())
+                .await
+                .is_err(),
+            "the reply went out before acquiring page capacity",
+        );
+        assert_eq!(door.reads.available_permits(), READ_PERMITS);
+        let note = event(&key, 7, now(), "during catch-up", vec![]);
+        send_frame(&mut publisher, json!(["EVENT", note])).await;
+        assert_eq!(receive(&mut publisher).await[2], true);
+
+        drop(page);
+        assert_eq!(
+            receive(&mut reader).await,
+            json!(["EVENT", "waiting", stored])
+        );
+        assert_eq!(receive(&mut reader).await, json!(["EOSE", "waiting"]));
+        // A second page can take the freed slot.
+        send_frame(&mut reader, json!(["REQ", "done", {"limit": 0}])).await;
+        assert_eq!(receive(&mut reader).await, json!(["EOSE", "done"]));
+        door.shutdown();
+        task.abort();
+    }
+
     /// A REQ's query, and the authority check before it, take a read permit:
     /// with every work permit held, a keeper's REQ on the sheltered door is
     /// answered, and its read permit is back before the EOSE. (The AUTH and
@@ -3275,6 +3497,100 @@ mod tests {
         assert!(PEAK_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) <= MAX_INFLIGHT_WRITES);
         routes.shutdown();
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_ready_ok_is_taken_before_live_delivery_even_at_the_end_of_a_turn() {
+        let tmp = TempDir::new().unwrap();
+        let key = Keys::generate();
+        let store = held_store(&tmp, false);
+        let relay = Arc::new(EventRelay::new(
+            store as Arc<dyn EventStore>,
+            Arc::new(Owner(key.public_key())),
+        ));
+        let mut session = keeper_session(&relay, &key);
+        let mut in_flight = InFlight::new();
+        let note = event(&key, 1, now(), "mine", vec![]);
+        let write = pending_write(&mut session, &note);
+        assert!(in_flight.start(write).await.is_empty());
+        relay.flush();
+
+        // A live batch may have consumed the task's last cooperative tick.
+        // The writer has already answered, so this turn must still send OK.
+        let replies = tokio::spawn(async move {
+            for _ in 0..1024 {
+                if !tokio::task::coop::has_budget_remaining() {
+                    break;
+                }
+                tokio::task::consume_budget().await;
+            }
+            assert!(!tokio::task::coop::has_budget_remaining());
+            in_flight.landed()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            replies,
+            [json!(["OK", note.id.to_hex(), true, ""]).to_string()]
+        );
+    }
+
+    /// The writer answers a whole batch at once. A connection takes every
+    /// `OK` that has landed as one batch, so they reach the socket in one
+    /// write, where each used to be taken and flushed on its own. Their
+    /// order is not promised, with or without the batch: a write the
+    /// connection had not yet polled comes out ahead of an older one.
+    #[tokio::test]
+    async fn oks_that_landed_together_are_taken_as_one_batch() {
+        let tmp = TempDir::new().unwrap();
+        let key = Keys::generate();
+        let store = held_store(&tmp, true);
+        let relay = Arc::new(EventRelay::new(
+            Arc::clone(&store) as Arc<dyn EventStore>,
+            Arc::new(Owner(key.public_key())),
+        ));
+        let _release_on_drop = ReleaseOnDrop(&store);
+        let mut session = keeper_session(&relay, &key);
+        let mut in_flight = InFlight::new();
+        let events: Vec<Event> = (0..12u64)
+            .map(|n| event(&key, 1, now() - 1_000 + n, &format!("batched {n}"), vec![]))
+            .collect();
+        for e in &events {
+            let write = pending_write(&mut session, e);
+            assert!(in_flight.start(write).await.is_empty());
+        }
+        // The store holds the first commit, so nothing has landed: there is
+        // no batch to take, and taking none leaves every write in flight.
+        entered(&store).await;
+        assert!(in_flight.landed().is_empty());
+        assert_eq!(in_flight.open.len(), events.len());
+
+        release(&store);
+        // Committed and answered, every one, before the connection looks.
+        relay.flush();
+        let batch = timeout(Duration::from_secs(5), in_flight.next_batch())
+            .await
+            .expect("the writes landed")
+            .expect("a batch");
+        let mut answered: Vec<(String, bool)> = batch
+            .iter()
+            .map(|reply| {
+                let frame: Value = serde_json::from_str(reply).unwrap();
+                assert_eq!(frame[0], "OK", "{frame}");
+                (
+                    frame[1].as_str().unwrap().to_owned(),
+                    frame[2].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        answered.sort();
+        let mut sent: Vec<(String, bool)> = events.iter().map(|e| (e.id.to_hex(), true)).collect();
+        sent.sort();
+        assert_eq!(answered, sent, "one batch holds every OK, once each");
+        assert!(in_flight.is_empty());
+        assert_eq!(in_flight.weight, 0);
+        assert!(in_flight.landed().is_empty());
+        assert!(in_flight.next_batch().await.is_none(), "nothing in flight");
     }
 
     #[tokio::test]
@@ -3537,18 +3853,21 @@ mod tests {
         let routes = routes_with_timings(
             &tmp,
             &key,
+            // A heartbeat and an idle deadline long enough that a runner
+            // under load, slow to wake either end, does not miss them: at
+            // 25 and 80 ms a Ping once came more than 100 ms late.
             Timings::new(
                 Duration::from_secs(30),
-                Duration::from_millis(25),
-                Duration::from_millis(80),
+                Duration::from_millis(100),
+                Duration::from_millis(400),
             ),
         );
         let (url, task) = listen(&routes, Visibility::Public).await;
         let (mut quiet, _) = connect_async(&url).await.unwrap();
         // Read nothing, so no Pong is sent back.
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(
-            closes_within(&mut quiet, Duration::from_millis(200)).await,
+            closes_within(&mut quiet, Duration::from_secs(2)).await,
             "a public socket that never answers is dropped"
         );
 
@@ -3561,9 +3880,9 @@ mod tests {
         .await
         .unwrap();
         // Answer each Ping for well past the idle deadline.
-        let until = tokio::time::Instant::now() + Duration::from_millis(250);
+        let until = tokio::time::Instant::now() + Duration::from_millis(1_000);
         while tokio::time::Instant::now() < until {
-            match timeout(Duration::from_millis(100), live.next()).await {
+            match timeout(Duration::from_secs(2), live.next()).await {
                 Ok(Some(Ok(ClientMessage::Ping(payload)))) => {
                     live.send(ClientMessage::Pong(payload)).await.unwrap()
                 }
@@ -3834,6 +4153,223 @@ mod tests {
                     .unwrap()
             };
             assert!(at("ok") < at("event"), "{id}: its OK comes first");
+        }
+        routes.shutdown();
+        task.abort();
+    }
+
+    /// The same through a long burst, sent while its replies are read. The
+    /// writer commits it in many batches, and the connection takes its own
+    /// events live several at a time, with an `OK` or two landing while it
+    /// does. Each event's `OK` has still been sent by the time the event
+    /// comes back.
+    #[tokio::test]
+    async fn a_long_burst_of_its_own_events_never_comes_back_ahead_of_an_ok() {
+        let tmp = TempDir::new().unwrap();
+        let key = Keys::generate();
+        let store = held_store(&tmp, false);
+        let routes = relay_over(Arc::clone(&store) as Arc<dyn EventStore>, &key, 100_000);
+        let (public, task) = listen(&routes, Visibility::Public).await;
+        let mut socket = connect(&public, Some(&key)).await;
+        send_frame(
+            &mut socket,
+            json!(["REQ", "mine", {"kinds": [1], "limit": 0}]),
+        )
+        .await;
+        assert_eq!(receive(&mut socket).await, json!(["EOSE", "mine"]));
+        let total = OWN_BURST;
+        let frames: Vec<String> = (0..total as u64)
+            .map(|n| event(&key, 1, now() - 10_000 + n, &format!("own {n}"), vec![]))
+            .map(|e| json!(["EVENT", e]).to_string())
+            .collect();
+        let (mut sink, mut stream) = socket.split();
+        let sender = tokio::spawn(async move {
+            for frame in frames {
+                sink.send(ClientMessage::Text(frame.into())).await.unwrap();
+            }
+            sink
+        });
+        let mut answered = std::collections::HashSet::new();
+        let mut came_back = 0;
+        while answered.len() < total || came_back < total {
+            let message = timeout(Duration::from_secs(10), stream.next())
+                .await
+                .expect("a frame in time")
+                .expect("the socket is open")
+                .unwrap();
+            let ClientMessage::Text(text) = message else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            match frame[0].as_str().unwrap() {
+                "OK" => {
+                    assert_eq!(frame[2], true, "{frame}");
+                    assert!(answered.insert(frame[1].as_str().unwrap().to_owned()));
+                }
+                "EVENT" => {
+                    let id = frame[2]["id"].as_str().unwrap();
+                    assert!(answered.contains(id), "{id} came back ahead of its OK");
+                    came_back += 1;
+                }
+                other => panic!("unexpected {other}"),
+            }
+        }
+        drop(sender.await.unwrap());
+        routes.shutdown();
+        task.abort();
+    }
+
+    /// Events in the burst above: enough that taking the `OK`s before the
+    /// rest of a live batch, rather than after, was caught in every one of
+    /// 30 runs.
+    const OWN_BURST: usize = 2_000;
+
+    /// The events queued for one connection, and their JSON in the order
+    /// they were published.
+    fn queued(fanout: &Arc<wok_store::live::LiveFanout>, count: u64, text: &str) -> Vec<String> {
+        let key = Keys::generate();
+        (0..count)
+            .map(|n| {
+                let event = event(&key, 1, now() - 1_000 + n, &format!("{text} {n}"), vec![]);
+                let live = LiveEvent::try_new(Visibility::Public, Arc::new(event)).unwrap();
+                fanout.publish(&live);
+                live.json().to_owned()
+            })
+            .collect()
+    }
+
+    /// One batch as the connection takes it: the first event, then whatever
+    /// the batch has room for, each making `frame` bytes of frames.
+    fn take_batch(live: &mut LiveReceiver, frame: usize) -> Vec<String> {
+        let mut batch = LiveBatch::default();
+        let mut taken = Vec::new();
+        let mut next = live.try_recv().ok();
+        while let Some(event) = next.take() {
+            taken.push(event.json().to_owned());
+            batch.push(if frame == 0 {
+                vec![]
+            } else {
+                vec!["x".repeat(frame)]
+            });
+            next = batch.next(live);
+        }
+        taken
+    }
+
+    /// A live batch takes the events queued behind the first, in the order
+    /// they were queued, up to its bounds. It takes nothing it will not
+    /// carry: what is left is still queued, and leads the next batch.
+    #[tokio::test]
+    async fn a_live_batch_takes_what_is_queued_up_to_its_bounds() {
+        use wok_store::live::{LIVE_QUEUE_BYTES, LIVE_TOTAL_BYTES, LiveFanout};
+        let fanout = LiveFanout::new(LIVE_QUEUE_BYTES, LIVE_TOTAL_BYTES);
+        let mut live = fanout.attach(Some(Visibility::Public));
+        assert!(take_batch(&mut live, 100).is_empty(), "nothing is queued");
+
+        // A commit of a few events is one batch.
+        let few = queued(&fanout, 5, "few");
+        assert_eq!(take_batch(&mut live, 100), few);
+        assert!(live.try_recv().is_err(), "all of it was taken");
+
+        // Events that match no subscription make no frames, so their number
+        // is what ends the batch.
+        let many = queued(&fanout, LIVE_BATCH_EVENTS as u64 * 2 + 3, "many");
+        let (first, rest) = many.split_at(LIVE_BATCH_EVENTS);
+        assert_eq!(take_batch(&mut live, 0), first);
+        let (second, last) = rest.split_at(LIVE_BATCH_EVENTS);
+        assert_eq!(take_batch(&mut live, 0), second);
+        assert_eq!(take_batch(&mut live, 0), last);
+
+        // Frames that fill the write buffer end it sooner: two halves of it,
+        // and the third event waits for the next batch.
+        let wide = queued(&fanout, 5, "wide");
+        let half = LIVE_BATCH_BYTES / 2;
+        assert_eq!(take_batch(&mut live, half), wide[..2]);
+        assert_eq!(take_batch(&mut live, half), wide[2..4]);
+        // One frame past the bound is a batch of its own.
+        assert_eq!(take_batch(&mut live, LIVE_BATCH_BYTES + 1), wide[4..]);
+        assert_eq!(live.queued_bytes(), 0);
+    }
+
+    /// A queue that lags part way through a batch ends the batch there. The
+    /// lag is reported by the next `recv`, as it is with no batch.
+    #[tokio::test]
+    async fn a_live_batch_stops_at_a_lagging_queue() {
+        use wok_store::live::{LIVE_TOTAL_BYTES, LiveFanout};
+        let fanout = LiveFanout::new(4_000, LIVE_TOTAL_BYTES);
+        let mut live = fanout.attach(Some(Visibility::Public));
+        let held = queued(&fanout, 2, "held");
+        let first = live.try_recv().expect("the first event is queued");
+        assert_eq!(first.json(), held[0]);
+        // Past the queue's byte budget: the publisher drops the queue.
+        queued(&fanout, 40, "too much");
+        let mut batch = LiveBatch::default();
+        batch.push(vec![first.frame_for("sub")]);
+        assert!(batch.next(&mut live).is_none());
+        assert_eq!(batch.replies.len(), 1, "what was taken is still sent");
+        assert!(matches!(live.recv().await, Err(LiveRecvError::Lagged)));
+    }
+
+    /// A burst reaches a subscriber whole: every event once on each of its
+    /// subscriptions, in the order committed, however the burst falls into
+    /// batches. The burst is longer than one batch may be.
+    #[tokio::test]
+    async fn a_burst_reaches_a_subscriber_whole_and_in_order() {
+        let tmp = TempDir::new().unwrap();
+        let key = Keys::generate();
+        let store = held_store(&tmp, false);
+        let routes = relay_over(Arc::clone(&store) as Arc<dyn EventStore>, &key, 100_000);
+        let (public, task) = listen(&routes, Visibility::Public).await;
+        let mut reader = connect(&public, Some(&key)).await;
+        for id in ["notes", "everything"] {
+            let filter = if id == "notes" {
+                json!({"kinds": [1], "limit": 0})
+            } else {
+                json!({"limit": 0})
+            };
+            send_frame(&mut reader, json!(["REQ", id, filter])).await;
+            assert_eq!(receive(&mut reader).await, json!(["EOSE", id]));
+        }
+        let mut writer = connect(&public, Some(&key)).await;
+        let total = LIVE_BATCH_EVENTS * 5;
+        // Every third event is a reaction, which one subscription leaves out.
+        let events: Vec<Event> = (0..total as u64)
+            .map(|n| {
+                let kind = if n % 3 == 0 { 7 } else { 1 };
+                event(
+                    &key,
+                    kind,
+                    now() - 10_000 + n,
+                    &format!("burst {n}"),
+                    vec![],
+                )
+            })
+            .collect();
+        for e in &events {
+            send_frame(&mut writer, json!(["EVENT", e])).await;
+        }
+        let ids_of = |kinds: &[u16]| -> Vec<String> {
+            events
+                .iter()
+                .filter(|e| kinds.contains(&e.kind.as_u16()))
+                .map(|e| e.id.to_hex())
+                .collect()
+        };
+        let (notes, everything) = (ids_of(&[1]), ids_of(&[1, 7]));
+        let mut seen: HashMap<String, Vec<String>> = HashMap::new();
+        for _ in 0..notes.len() + everything.len() {
+            let frame = receive(&mut reader).await;
+            assert_eq!(frame[0], "EVENT", "{frame}");
+            seen.entry(frame[1].as_str().unwrap().to_owned())
+                .or_default()
+                .push(frame[2]["id"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(seen["notes"], notes);
+        assert_eq!(seen["everything"], everything);
+        for _ in 0..total {
+            let reply = receive(&mut writer).await;
+            assert_eq!(reply[0], "OK");
+            assert_eq!(reply[2], true, "{reply}");
         }
         routes.shutdown();
         task.abort();
