@@ -2,7 +2,7 @@
 //! listener clients reach through a TLS proxy, the private Unix socket the
 //! supervisor drives it by, and the command line.
 use crate::relay::{
-    Access, DeviceGrant, Door, LEASE_SECONDS, Live, RoomError, RoomRelay, RoomSpec,
+    Access, DeviceGrant, Door, LEASE_SECONDS, Live, RoomError, RoomRelay, RoomSpec, Subscription,
 };
 use axum::{
     Router,
@@ -18,7 +18,7 @@ use nostr::event::Event;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     ffi::OsString,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -183,11 +183,45 @@ pub enum HostError {
     Listener(#[from] tokio::task::JoinError),
 }
 
+type Feed = broadcast::Sender<Arc<Live>>;
+type FeedKey = (String, Door);
+
+/// Connections keep their own feed alive. A quiet room never consumes a
+/// busy neighbour's queue, and asks do not compete with room history.
+#[derive(Default)]
+struct Feeds(Mutex<HashMap<FeedKey, std::sync::Weak<Feed>>>);
+
+impl Feeds {
+    fn subscribe(&self, room: &str, door: Door) -> Arc<Feed> {
+        let mut feeds = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        feeds.retain(|_, feed| feed.strong_count() != 0);
+        let slot = feeds.entry((room.to_owned(), door)).or_default();
+        if let Some(feed) = slot.upgrade() {
+            return feed;
+        }
+        let feed = Arc::new(broadcast::channel(128).0);
+        *slot = Arc::downgrade(&feed);
+        feed
+    }
+
+    fn publish(&self, live: Live) {
+        let feed = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(live.room.clone(), live.door))
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(feed) = feed {
+            let _ = feed.send(Arc::new(live));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Host {
     relay: Arc<Mutex<RoomRelay>>,
     url: Arc<str>,
-    live: broadcast::Sender<Live>,
+    live: Arc<Feeds>,
     changes: watch::Sender<u64>,
     slots: Arc<Semaphore>,
     asks: Arc<Semaphore>,
@@ -272,12 +306,11 @@ impl Host {
     /// `limits.connections` connections in all, of which at most three
     /// quarters may be on the ask door.
     fn new(relay: RoomRelay, url: Arc<str>, limits: Limits) -> Self {
-        let (live, _) = broadcast::channel(128);
         let (changes, _) = watch::channel(0);
         Self {
             relay: Arc::new(Mutex::new(relay)),
             url,
-            live,
+            live: Arc::default(),
             changes,
             slots: Arc::new(Semaphore::new(limits.connections)),
             asks: Arc::new(Semaphore::new(limits.asks())),
@@ -338,33 +371,30 @@ const LIVE_BATCH_BYTES: usize = 64 * 1024;
 const RECHECK: Duration = Duration::from_millis(250);
 
 /// The live event a connection woke for and whatever else has queued behind
-/// it, up to the batch bounds, each with its JSON, and whether the queue
+/// it, up to the batch bounds, and whether the queue
 /// lagged: dropped events this connection had not read. What was taken
 /// before a lag is still sent.
 fn live_batch(
-    first: Result<Live, broadcast::error::RecvError>,
-    live: &mut broadcast::Receiver<Live>,
-) -> (Vec<Live>, Vec<String>, bool) {
+    first: Result<Arc<Live>, broadcast::error::RecvError>,
+    live: &mut broadcast::Receiver<Arc<Live>>,
+) -> (Vec<Arc<Live>>, bool) {
     let mut batch = Vec::new();
-    let mut json = Vec::new();
     let mut bytes = 0;
     let mut next = first.map_err(|_| ());
     loop {
         match next {
             Ok(delivered) => {
-                let text = delivered.event.as_json();
-                bytes += text.len();
-                json.push(text);
+                bytes += delivered.json.len();
                 batch.push(delivered);
             }
-            Err(()) => return (batch, json, true),
+            Err(()) => return (batch, true),
         }
         if batch.len() >= LIVE_BATCH_EVENTS || bytes >= LIVE_BATCH_BYTES {
-            return (batch, json, false);
+            return (batch, false);
         }
         next = match live.try_recv() {
             Ok(delivered) => Ok(delivered),
-            Err(broadcast::error::TryRecvError::Empty) => return (batch, json, false),
+            Err(broadcast::error::TryRecvError::Empty) => return (batch, false),
             Err(_) => Err(()),
         };
     }
@@ -531,8 +561,9 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
     if !send(&mut socket, json!(["OK", id, true, ""])).await {
         return;
     }
-    let mut subscriptions: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let mut live = host.live.subscribe();
+    let mut subscriptions: BTreeMap<String, Subscription> = BTreeMap::new();
+    let feed = host.live.subscribe(access.room(), access.door());
+    let mut live = feed.subscribe();
     let mut changed = host.changes.subscribe();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut window = Instant::now();
@@ -579,42 +610,25 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                 }
             }
             received = live.recv() => {
-                let (batch, json, lagged) = live_batch(received, &mut live);
-                // One trip under the lock matches the whole batch, with the
-                // access check `delivers` makes for each event, and returns
-                // the subscriptions each event goes to.
+                let (batch, lagged) = live_batch(received, &mut live);
+                // Matching uses scoped, parsed filters. Check before each
+                // delivery and on any change, without holding the store lock.
+                let mut checked = Instant::now();
                 if !batch.is_empty() && !subscriptions.is_empty() {
-                    let who = access.clone();
-                    let filters = subscriptions.clone();
-                    let matched = work(&host, move |relay| {
-                        let now = now();
-                        Ok(batch
-                            .iter()
-                            .map(|delivered| {
-                                filters
-                                    .iter()
-                                    .filter(|(_, filters)| {
-                                        filters.iter().any(|f| {
-                                            relay.delivers(&who, delivered, f.clone(), now)
-                                        })
-                                    })
-                                    .map(|(id, _)| id.clone())
-                                    .collect::<Vec<_>>()
-                            })
-                            .collect::<Vec<_>>())
-                    })
-                    .await
-                    .unwrap_or_default();
-                    // The frames go out after the lock is let go.
-                    let mut checked = Instant::now();
-                    for (text, ids) in json.iter().zip(matched) {
-                        for id in ids {
+                    if !authorised(&host, &access).await {
+                        let _ = send(&mut socket, json!(["NOTICE", "access removed"])).await;
+                        break;
+                    }
+                    for event in batch {
+                        for (id, subscription) in &subscriptions {
+                            if !subscription.matches(&access, &event) {
+                                continue;
+                            }
                             if !still_holds(&host, &access, &mut changed, &mut checked).await {
-                                let notice = json!(["NOTICE", "access removed"]);
-                                let _ = send(&mut socket, notice).await;
+                                let _ = send(&mut socket, json!(["NOTICE", "access removed"])).await;
                                 break 'session;
                             }
-                            if !send_text(&mut socket, event_frame(&id, text)).await {
+                            if !send_text(&mut socket, event_frame(id, &event.json)).await {
                                 return;
                             }
                         }
@@ -663,11 +677,15 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                         };
                         let id = event.id.to_hex();
                         let access = access.clone();
-                        match work(&host, move |relay| relay.publish(&access, &event, now())).await {
-                            Ok((outcome, live)) => {
-                                if outcome != PutOutcome::Duplicate {
-                                    let _ = host.live.send(live);
-                                }
+                        let feeds = host.live.clone();
+                        match work(&host, move |relay| {
+                            let (outcome, live) = relay.publish(&access, &event, now())?;
+                            if outcome != PutOutcome::Duplicate {
+                                feeds.publish(live);
+                            }
+                            Ok(())
+                        }).await {
+                            Ok(()) => {
                                 if !send(&mut socket, json!(["OK", id, true, ""])).await {
                                     break;
                                 }
@@ -688,44 +706,20 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                         else {
                             break;
                         };
-                        if subscriptions.len() >= 16 && !subscriptions.contains_key(&id) {
+                        // CLOSED must end the previous subscription too.
+                        subscriptions.remove(&id);
+                        if subscriptions.len() >= 16 {
                             let refusal = json!(["CLOSED", id, "too many subscriptions"]);
                             let _ = send(&mut socket, refusal).await;
                             continue;
                         }
                         let filters = array[2..].to_vec();
-                        let query = filters.clone();
                         let who = access.clone();
-                        // One page of history: 128 events or 2 MiB, whichever
-                        // comes first, across all of the request's filters,
-                        // each serialised once.
-                        let history = work(&host, move |relay| {
-                            let mut events = Vec::new();
-                            let mut ids = HashSet::new();
-                            let mut bytes = 0;
-                            for filter in query {
-                                for event in relay.query(&who, filter, now())? {
-                                    if ids.insert(event.id) {
-                                        let text = event.as_json();
-                                        bytes += text.len();
-                                        if bytes > 2 * 1024 * 1024 || events.len() >= 128 {
-                                            return Ok(events);
-                                        }
-                                        events.push(text);
-                                    }
-                                }
-                            }
-                            Ok(events)
-                        })
-                        .await;
+                        let mut checked = Instant::now();
+                        let history = work(&host, move |relay| relay.subscribe(&who, filters, now())).await;
                         match history {
-                            Ok(events) => {
-                                subscriptions.insert(id.clone(), filters);
-                                // The query checked access under the lock. The
-                                // page goes out as live frames do, checked again
-                                // on a change or once the check is old, so live
-                                // events queued meanwhile are read in time.
-                                let mut checked = Instant::now();
+                            Ok((subscription, events)) => {
+                                subscriptions.insert(id.clone(), subscription);
                                 for text in &events {
                                     if !still_holds(&host, &access, &mut changed, &mut checked).await {
                                         let notice = json!(["NOTICE", "access removed"]);
@@ -824,31 +818,19 @@ async fn control(mut stream: UnixStream, host: Host) {
         Some(Control::Publish { v: 1, room, events })
             if !events.is_empty() && events.len() <= 2 =>
         {
-            let mut accepted = Vec::new();
-            let mut error = None;
-            for event in events {
-                let room = room.clone();
-                match work(&host, move |relay| {
-                    relay.publish_closing(&room, &event, now())
-                })
-                .await
-                {
-                    Ok((outcome, live)) => {
-                        accepted.push(live.event.id.to_hex());
-                        if outcome != PutOutcome::Duplicate {
-                            let _ = host.live.send(live);
-                        }
-                    }
-                    Err(refused) => {
-                        error = Some(refused);
-                        break;
+            let feeds = host.live.clone();
+            work(&host, move |relay| {
+                let committed = relay.publish_closing_events(&room, &events, now())?;
+                let mut accepted = Vec::with_capacity(committed.len());
+                for (outcome, live) in committed {
+                    accepted.push(live.event.id.to_hex());
+                    if outcome != PutOutcome::Duplicate {
+                        feeds.publish(live);
                     }
                 }
-            }
-            match error {
-                Some(error) => Err(error),
-                None => Ok(json!({"accepted":accepted})),
-            }
+                Ok(json!({"accepted":accepted}))
+            })
+            .await
         }
         _ => Err(RoomError::Invalid),
     };
@@ -1021,6 +1003,7 @@ pub fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    mod delivery;
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use nostr::{
@@ -1028,6 +1011,7 @@ mod tests {
         key::Keys,
         types::Timestamp,
     };
+    use std::collections::HashSet;
     use tempfile::TempDir;
     use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
     type Client = tokio_tungstenite::WebSocketStream<
@@ -1752,6 +1736,17 @@ mod tests {
             command(&f, json!({"op":"sync","v":1,"rooms":rooms,"grants":grants})).await["ok"],
             true
         );
+        // Keep renewing while the fixture signs and seeds history too.
+        // On a busy builder that preparation alone can outlast the lease.
+        let mut supervisor = tokio::task::JoinSet::new();
+        let socket = f.socket.clone();
+        let snapshot = json!({"op":"sync","v":1,"rooms":rooms,"grants":grants});
+        supervisor.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                assert_eq!(command_at(&socket, snapshot.clone()).await["ok"], true);
+            }
+        });
         let event = |keys: &Keys, i: usize| {
             signed(
                 keys,
@@ -1883,5 +1878,7 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
         assert_eq!(live, sent);
         assert_eq!(page, seeded);
+        assert!(supervisor.try_join_next().is_none());
+        supervisor.shutdown().await;
     }
 }

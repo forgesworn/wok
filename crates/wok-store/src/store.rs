@@ -4104,6 +4104,7 @@ impl SqliteEventStore {
         idxs: &[usize],
         results: &mut [Option<PutResult>],
         began: std::time::Instant,
+        atomic: bool,
     ) -> Result<BatchEnd, EventStoreError> {
         // The first event a pass reaches is always started, whatever the
         // clock says, so every pass makes progress.
@@ -4181,6 +4182,17 @@ impl SqliteEventStore {
                 Err(error) => return Err(error.into()),
             }
         }
+        // An atomic pair cannot use the writer's usual partial success or
+        // retry just the remaining item. Refuse before either becomes visible.
+        if atomic {
+            for &i in idxs {
+                if let Some(Err(error)) = &results[i] {
+                    self.budget.disarm();
+                    tx.rollback()?;
+                    return Err(again(error));
+                }
+            }
+        }
         // Once, just before the commit and for the whole batch: the disk
         // must still leave each ordinary event's reserve. Deletions are
         // exempt, as one at a time.
@@ -4213,6 +4225,48 @@ impl SqliteEventStore {
         tx.commit()?;
         self.commits.fetch_add(1, AtomicOrdering::Relaxed);
         Ok(BatchEnd::Committed { reclaimed })
+    }
+
+    /// Store two persistent events together, or leave the store unchanged.
+    /// As for individual puts, an existing event counts as a successful retry.
+    /// Unlike a writer batch this never retries a subset after a refusal.
+    pub fn put_atomic_pair(
+        &self,
+        pair: &[PreparedPut; 2],
+    ) -> Result<[PutOutcome; 2], EventStoreError> {
+        for put in pair {
+            if put.is_ephemeral() {
+                return Err(EventStoreError::Invalid);
+            }
+            if !put.is_deletion() && !self.has_headroom(true, self.reserves(put).1)? {
+                return Err(EventStoreError::Full);
+            }
+        }
+        let mut conn = self.lock()?;
+        let mut results = [None, None];
+        let end = self.run_batch(
+            &mut conn,
+            pair,
+            &[0, 1],
+            &mut results,
+            std::time::Instant::now(),
+            true,
+        );
+        self.budget.disarm();
+        match end? {
+            BatchEnd::Short { .. } => Err(EventStoreError::Full),
+            BatchEnd::Lost { error, .. } => Err(error),
+            BatchEnd::Committed { reclaimed } => {
+                if reclaimed {
+                    self.checkpoint_after_reclaim(&conn);
+                }
+                self.enforce_wal_ceiling(&conn);
+                let [Some(Ok(one)), Some(Ok(two))] = results else {
+                    return Err(EventStoreError::Poisoned);
+                };
+                Ok([one, two])
+            }
+        }
     }
 
     /// Take the write lock and settle `idxs`, retrying without the events a
@@ -4261,7 +4315,7 @@ impl SqliteEventStore {
         // their time without end.
         let began = std::time::Instant::now();
         while !idxs.is_empty() {
-            let end = self.run_batch(conn, batch, &idxs, results, began);
+            let end = self.run_batch(conn, batch, &idxs, results, began, false);
             // Never leave an expired timer on the connection for whatever
             // runs next, not even its BEGIN.
             self.budget.disarm();
@@ -8369,6 +8423,40 @@ PRAGMA user_version=2;")).unwrap();
         ));
         found.sort();
         found
+    }
+
+    #[test]
+    fn atomic_pair_rolls_back_the_first_when_the_second_exceeds_quota() {
+        let tmp = TempDir::new().unwrap();
+        let mut db = store(&tmp);
+        let keys = Keys::generate();
+        let pair = [
+            prepared(
+                Visibility::Sheltered,
+                &event(&keys, 1462, NOW, "first", &[]),
+            ),
+            prepared(
+                Visibility::Sheltered,
+                &event(&keys, 1461, NOW, &"x".repeat(16384), &[]),
+            ),
+        ];
+        db.set_byte_ceiling(8192);
+        assert!(matches!(
+            db.put_atomic_pair(&pair),
+            Err(EventStoreError::Full)
+        ));
+        assert_eq!(db.logical_bytes().unwrap(), 0);
+        assert!(all_ids(&db).is_empty());
+        assert_eq!(
+            db.put_prepared_batch(&pair[..1]).pop().unwrap().unwrap(),
+            PutOutcome::Stored
+        );
+        db.set_byte_ceiling(1_000_000);
+        assert_eq!(
+            db.put_atomic_pair(&pair).unwrap(),
+            [PutOutcome::Duplicate, PutOutcome::Stored]
+        );
+        assert_eq!(all_ids(&db).len(), 2);
     }
 
     #[test]

@@ -2,9 +2,23 @@
 
 ## Unreleased
 
+## 0.8.4 - 2026-12-13
+
+- `wok-roomd` now queues live events separately for each room and door. A
+  burst in one room can no longer interrupt an unrelated room's live stream.
+  Connections share each verified event and its stored JSON. Filters are
+  scoped and parsed once when the subscription opens.
+- A rejected replacement closes the previous subscription. A history page
+  takes the newest distinct events across all filters, even when an earlier
+  filter alone has 128 matches.
+- The supervisor's pair of closing events commits together. If either event
+  fails validation, storage or quota checks, neither new event is delivered
+  or recorded. A retry still accepts events already stored.
+- The container now includes both licence files in `/usr/share/doc/wok/`.
+
 - `THIRD_PARTY_LICENSES.txt` collects the licence notices of the crates that
   ship in `wok-roomd` and `wokd`, for binary distributions. Regenerate it with
-  `python3 scripts/licences.py`; `scripts/check` and CI fail when it no longer
+  `python3 scripts/licences.py`; `scripts/check` and Linux CI fail when it no longer
   matches `Cargo.lock`.
 - `wokd probe --config <file>`: exits 0 when the relay that file configures
   accepts a connection, and 1 otherwise, for a container's health check. The

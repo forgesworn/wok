@@ -135,8 +135,9 @@ process's job to verify a keeper's signed grants before it passes them on.
 - `{"v":1,"op":"publish","room":"...","events":[...]}` stores one or two
   closing events (kinds 1461 and 1462) that the room's inviter has already
   signed. The signature and expiry checks are the room door's. The reply
-  lists the ids `accepted`. A repeat is accepted without a second live
-  delivery.
+  lists the ids `accepted`. Both events commit together, before either is
+  sent live. If one fails, no new event is stored or delivered. A repeat
+  is accepted without a second live delivery.
 - `{"v":1,"op":"purge","room":"..."}` records a tombstone for the room,
   removes its access, deletes its events with their replacement and deletion
   records, truncates the write-ahead log and removes the database file. The
@@ -149,6 +150,13 @@ process's job to verify a keeper's signed grants before it passes them on.
 Each control request and each stored event is one unit of work on one lock,
 so a `sync` is seen whole or not at all.
 
+A new `REQ` with the same subscription id replaces its previous filters.
+If the replacement is refused, `CLOSED` ends the old subscription too. Each
+filter selects its own limited page. The relay merges the pages newest
+first, breaking ties by event id and sending each event once. It applies the
+history limits below to this merged result. Live events are queued per room
+and door, so a busy room cannot displace another room's queued events.
+
 ## Limits
 
 | | |
@@ -159,7 +167,7 @@ so a `sync` is seen whole or not at all.
 | Frames | 120 a minute on a connection, 257 KiB each |
 | Subscriptions | 16 on a connection, up to 8 filters each |
 | One history reply | 128 events or 2 MiB |
-| Live events queued for a connection | 128; one that falls further behind is told to reconnect and closed |
+| Live events queued for a connection | 128 on its room and door. A connection that falls further behind is told to reconnect and closed |
 | Device grants in a list | 1,024 |
 | Control requests in progress | 8 |
 
