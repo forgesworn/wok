@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Compare a candidate with the pinned Linux x86-64 release, then run the
+# larger load cases and a short soak. Set WOK_SOAK_SECONDS=86400 for a day.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+if [[ -z "${WOK_PREVIOUS_ROOMD:-}" ]]; then
+    if [[ $(uname -sm) != 'Linux x86_64' ]]; then
+        echo "Set WOK_PREVIOUS_ROOMD to the verified 0.8.4 binary for this host" >&2
+        exit 1
+    fi
+    name=wok-roomd-0.8.4-linux-x64
+    curl -fsSL --retry 3 "https://github.com/forgesworn/wok/releases/download/v0.8.4/$name.tar.gz" > "$scratch/archive"
+    (
+        cd "$scratch"
+        echo 'a16401641a3d7fb6e52725ebf9f9d4e9e64fb0fccac003bda76435286f579f3e  archive' | sha256sum -c -
+        tar -xzf archive "$name/wok-roomd"
+        echo "f09299ef313ffa8770fa5a53781a5339f8517f82ae781aaf3cc5585540160c53  $name/wok-roomd" | sha256sum -c -
+    )
+    export WOK_PREVIOUS_ROOMD="$scratch/$name/wok-roomd"
+fi
+test -x "$WOK_PREVIOUS_ROOMD"
+export WOK_SOAK_SECONDS="${WOK_SOAK_SECONDS:-65}"
+cargo test --locked --release -p wok-roomd --test roomd -- --include-ignored --test-threads=1 --nocapture

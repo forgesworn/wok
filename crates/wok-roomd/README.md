@@ -144,11 +144,33 @@ process's job to verify a keeper's signed grants before it passes them on.
   reply is `eventsDeleted`. A repeat returns zero. Other rooms are not
   touched. For 30 days afterwards the room's id is refused with `room
   closed`, so a device that was offline learns that the room ended.
-- `{"v":1,"op":"status"}` returns `rooms`, `devices`, `usedBytes` and
-  `leaseActive`. It names no room, device or address.
+- `{"v":1,"op":"status"}` returns `rooms`, `devices`, `usedBytes`,
+  `leaseActive` and `metrics`. The control socket is the only place to
+  read these totals. There is no public metrics endpoint.
 
-Each control request and each stored event is one unit of work on one lock,
-so a `sync` is seen whole or not at all.
+A `sync` replaces the whole snapshot. Purge, maintenance, closing events and
+ask writes also take exclusive access. Member writes to separate rooms can
+commit in parallel. Each writer reserves up to 1 MiB of spare quota and
+returns unused space after commit. Larger writes and writers near the
+ceiling wait for the exact balance. A room's charge is read at open, after
+a write and on expiry. Rooms omitted from a snapshot still count until
+purged. The database format is unchanged.
+
+### Reading the private metrics
+
+Counts start at process launch and survive the one-minute log reports.
+Snapshots can include work in progress. They contain no identifiers.
+
+| Fields under `metrics` | Meaning |
+| --- | --- |
+| `activeConnections`, `connectionLimit` | Occupied slots, including pending AUTH, and configured capacity |
+| `eventsReceived`, `eventsStored`, `duplicates`, `ephemeral` | Submitted events including closing events, new durable writes, accepted repeats and ephemeral accepts |
+| `eventsDelivered` | Successful history and live frame sends, once per matching subscription |
+| `writeLatencyUs` | Nearest-rank p50, p95 and p99 in microseconds for the last 1,024 accepted write requests including queueing, with sample count. Empty percentiles are null. A closing pair is one request |
+| `queueDepth`, `queueLimit`, `peakReaderBacklog`, `laggedConnections` | Largest current room or ask queue, capacity per queue, highest observed reader backlog and connections closed after lag |
+| `databaseBytes`, `walBytes` | Total lengths of the metadata and room SQLite files and their write-ahead logs. `usedBytes` remains the logical quota charge |
+| `leaseRemainingMs`, `leaseRenewals`, `leaseRefusals` | Time left on the supervisor lease, successful syncs including the first, and rejected sync requests |
+| `refusals` | Counts by capacity, address rate, ask capacity, silence, authentication, frame rate, event or subscription refusal |
 
 A new `REQ` with the same subscription id replaces its previous filters.
 If the replacement is refused, `CLOSED` ends the old subscription too. Each
@@ -205,3 +227,29 @@ cargo test --locked -p wok-roomd
 
 These run on one machine. They say nothing about a relay on the internet
 behind a proxy, a mobile network or a particular phone.
+
+### Load, interruption and recovery
+
+`scripts/check-roomd` checks a Linux x86-64 candidate against the pinned
+0.8.4 archive and executable digests. On another platform set
+`WOK_PREVIOUS_ROOMD` to the absolute path of a verified 0.8.4 binary.
+The comparison alternates versions on the same host, discards a warm-up
+and flags a median slowdown over 25% across five runs of 128 clients in
+four rooms. The timed interval runs from the first writes until all
+acknowledgements and expected deliveries arrive. It excludes setup.
+
+Separate 128- and 256-connection runs verify event ids and delivery order.
+The reconnect test drops a WebSocket, changes its simulated proxy address,
+checks missed history and tries again after withdrawal. The recovery test
+copies a stopped data directory, including its salt and tombstones, starts
+a fresh relay and checks that access still requires a new supervisor lease.
+
+CI uses a 65-second sample. For a full day run the following on a Unix host
+with `ps` available. The test starts its own relay, renews the lease, sends
+a signed event every two seconds and checks every live id. It prints
+resident memory in KiB and delivery latency in microseconds every 30
+messages. Retain the output with the commit and executable digest.
+
+```sh
+cargo test --release --locked -p wok-roomd --test roomd -- --ignored --exact qualification::room_soak --nocapture
+```

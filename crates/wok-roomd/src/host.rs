@@ -24,7 +24,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -36,6 +36,9 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch},
 };
 use wok_store::{PutOutcome, relay::MAX_RELAY_FRAME_BYTES};
+
+mod metrics;
+const QUEUE_LIMIT: usize = 128;
 
 const USAGE: &str = "usage:
   wok-roomd --data <dir> --control <socket> --url <wss://host/events>
@@ -199,7 +202,7 @@ impl Feeds {
         if let Some(feed) = slot.upgrade() {
             return feed;
         }
-        let feed = Arc::new(broadcast::channel(128).0);
+        let feed = Arc::new(broadcast::channel(QUEUE_LIMIT).0);
         *slot = Arc::downgrade(&feed);
         feed
     }
@@ -219,7 +222,7 @@ impl Feeds {
 
 #[derive(Clone)]
 struct Host {
-    relay: Arc<Mutex<RoomRelay>>,
+    relay: Arc<RwLock<RoomRelay>>,
     url: Arc<str>,
     live: Arc<Feeds>,
     changes: watch::Sender<u64>,
@@ -228,6 +231,7 @@ struct Host {
     rates: Arc<Mutex<HashMap<IpAddr, (Instant, u32)>>>,
     limits: Limits,
     refusals: Arc<Refusals>,
+    metrics: Arc<metrics::Metrics>,
 }
 
 /// What the host allows at once, and how soon it lets a vanished connection
@@ -256,7 +260,7 @@ impl Limits {
     }
 }
 
-/// Connections turned away or closed since the last report. Counts only:
+/// Cumulative connections turned away or closed. Counts only:
 /// never a key, a room or an address.
 #[derive(Default)]
 struct Refusals {
@@ -268,19 +272,19 @@ struct Refusals {
     asks: AtomicU64,
     /// Sent nothing, not even a pong, for too long.
     silent: AtomicU64,
+    reported: Mutex<[u64; 4]>,
 }
 
 impl Refusals {
     /// One line on what was counted since the last call, which starts the
     /// counts again, or nothing when nothing was.
     fn report(&self, connections: usize) -> Option<String> {
-        let take = |count: &AtomicU64| count.swap(0, Ordering::Relaxed);
-        let (full, fast, asks, silent) = (
-            take(&self.full),
-            take(&self.fast),
-            take(&self.asks),
-            take(&self.silent),
-        );
+        let current = [&self.full, &self.fast, &self.asks, &self.silent];
+        let mut reported = self.reported.lock().unwrap_or_else(|e| e.into_inner());
+        let [full, fast, asks, silent] = std::array::from_fn(|i| {
+            let count = current[i].load(Ordering::Relaxed);
+            count.wrapping_sub(std::mem::replace(&mut reported[i], count))
+        });
         let mut parts = Vec::new();
         if full > 0 {
             parts.push(format!(
@@ -308,7 +312,7 @@ impl Host {
     fn new(relay: RoomRelay, url: Arc<str>, limits: Limits) -> Self {
         let (changes, _) = watch::channel(0);
         Self {
-            relay: Arc::new(Mutex::new(relay)),
+            relay: Arc::new(RwLock::new(relay)),
             url,
             live: Arc::default(),
             changes,
@@ -317,6 +321,7 @@ impl Host {
             rates: Arc::new(Mutex::new(HashMap::new())),
             limits,
             refusals: Arc::default(),
+            metrics: Arc::default(),
         }
     }
 
@@ -333,14 +338,28 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Every use of the relay is blocking work on SQLite, one caller at a time.
+/// Hold a shared grant snapshot for authentication, reads and member writes.
 async fn work<T: Send + 'static>(
+    host: &Host,
+    f: impl FnOnce(&RoomRelay) -> Result<T, RoomError> + Send + 'static,
+) -> Result<T, RoomError> {
+    let relay = host.relay.clone();
+    tokio::task::spawn_blocking(move || {
+        let relay = relay.read().map_err(|_| RoomError::Unavailable)?;
+        f(&relay)
+    })
+    .await
+    .map_err(|_| RoomError::Unavailable)?
+}
+
+/// Snapshot changes, maintenance and the ask/closing protocols are exclusive.
+async fn exclusive<T: Send + 'static>(
     host: &Host,
     f: impl FnOnce(&mut RoomRelay) -> Result<T, RoomError> + Send + 'static,
 ) -> Result<T, RoomError> {
     let relay = host.relay.clone();
     tokio::task::spawn_blocking(move || {
-        let mut relay = relay.lock().map_err(|_| RoomError::Unavailable)?;
+        let mut relay = relay.write().map_err(|_| RoomError::Unavailable)?;
         f(&mut relay)
     })
     .await
@@ -528,9 +547,11 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
     };
     let Some(auth) = auth.filter(|v| v.as_array().is_some_and(|a| a.len() == 2) && v[0] == "AUTH")
     else {
+        host.metrics.auth.fetch_add(1, Ordering::Relaxed);
         return;
     };
     let Ok(event) = serde_json::from_value::<Event>(auth[1].clone()) else {
+        host.metrics.auth.fetch_add(1, Ordering::Relaxed);
         return;
     };
     let id = event.id.to_hex();
@@ -543,6 +564,7 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
         Ok(access) => access,
         Err(error) => {
             let _ = send(&mut socket, json!(["OK", id, false, error.to_string()])).await;
+            host.metrics.auth.fetch_add(1, Ordering::Relaxed);
             return;
         }
     };
@@ -610,6 +632,9 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                 }
             }
             received = live.recv() => {
+                if received.is_ok() {
+                    host.metrics.peak_pending.fetch_max(live.len() as u64 + 1, Ordering::Relaxed);
+                }
                 let (batch, lagged) = live_batch(received, &mut live);
                 // Matching uses scoped, parsed filters. Check before each
                 // delivery and on any change, without holding the store lock.
@@ -631,10 +656,12 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                             if !send_text(&mut socket, event_frame(id, &event.json)).await {
                                 return;
                             }
+                            host.metrics.delivered.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
                 if lagged {
+                    host.metrics.lagged.fetch_add(1, Ordering::Relaxed);
                     let notice = json!(["NOTICE", "live stream interrupted; reconnect"]);
                     let _ = send(&mut socket, notice).await;
                     break;
@@ -652,6 +679,7 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                 }
                 frames += 1;
                 if frames > 120 {
+                    host.metrics.rate.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
                 let Message::Text(text) = message else {
@@ -672,25 +700,38 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                 };
                 match array.first().and_then(Value::as_str) {
                     Some("EVENT") if array.len() == 2 => {
+                        host.metrics.received.fetch_add(1, Ordering::Relaxed);
+                        let started = Instant::now();
                         let Ok(event) = serde_json::from_value::<Event>(array[1].clone()) else {
+                            host.metrics.refused.fetch_add(1, Ordering::Relaxed);
                             break;
                         };
                         let id = event.id.to_hex();
                         let access = access.clone();
                         let feeds = host.live.clone();
-                        match work(&host, move |relay| {
-                            let (outcome, live) = relay.publish(&access, &event, now())?;
-                            if outcome != PutOutcome::Duplicate {
-                                feeds.publish(live);
-                            }
-                            Ok(())
-                        }).await {
-                            Ok(()) => {
+                        let written = if access.door() == Door::Room {
+                            work(&host, move |relay| {
+                                relay.publish_member(&access, &event, now, |live| feeds.publish(live))
+                            }).await
+                        } else {
+                            exclusive(&host, move |relay| {
+                                let (outcome, live) = relay.publish(&access, &event, now())?;
+                                if outcome != PutOutcome::Duplicate {
+                                    feeds.publish(live);
+                                }
+                                Ok(outcome)
+                            }).await
+                        };
+                        match written {
+                            Ok(outcome) => {
+                                host.metrics.accepted(outcome);
+                                host.metrics.record(started);
                                 if !send(&mut socket, json!(["OK", id, true, ""])).await {
                                     break;
                                 }
                             }
                             Err(error) => {
+                                host.metrics.refused.fetch_add(1, Ordering::Relaxed);
                                 let refusal = json!(["OK", id, false, error.to_string()]);
                                 if !send(&mut socket, refusal).await {
                                     break;
@@ -709,6 +750,7 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                         // CLOSED must end the previous subscription too.
                         subscriptions.remove(&id);
                         if subscriptions.len() >= 16 {
+                            host.metrics.subscriptions.fetch_add(1, Ordering::Relaxed);
                             let refusal = json!(["CLOSED", id, "too many subscriptions"]);
                             let _ = send(&mut socket, refusal).await;
                             continue;
@@ -729,13 +771,15 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                                     if !send_text(&mut socket, event_frame(&id, text)).await {
                                         return;
                                     }
+                            host.metrics.delivered.fetch_add(1, Ordering::Relaxed);
                                 }
                                 if !send(&mut socket, json!(["EOSE", id])).await {
                                     break;
                                 }
                             }
                             Err(error) => {
-                                let refusal = json!(["CLOSED", id, error.to_string()]);
+                                host.metrics.subscriptions.fetch_add(1, Ordering::Relaxed);
+                            let refusal = json!(["CLOSED", id, error.to_string()]);
                                 if !send(&mut socket, refusal).await {
                                     break;
                                 }
@@ -795,6 +839,7 @@ async fn control(mut stream: UnixStream, host: Host) {
         Ok(Ok(n)) if n <= 1024 * 1024 => serde_json::from_slice::<Control>(&bytes).ok(),
         _ => None,
     };
+    let sync = matches!(request, Some(Control::Sync { .. }));
     let changed = matches!(request, Some(Control::Sync { .. } | Control::Purge { .. }));
     let result = match request {
         Some(Control::Sync {
@@ -802,27 +847,40 @@ async fn control(mut stream: UnixStream, host: Host) {
             rooms,
             grants,
         }) => {
-            work(&host, move |relay| {
+            exclusive(&host, move |relay| {
                 relay.synchronise(rooms, grants, now())?;
                 Ok(json!({"leaseSeconds":LEASE_SECONDS}))
             })
             .await
         }
         Some(Control::Purge { v: 1, room }) => {
-            work(&host, move |relay| {
+            exclusive(&host, move |relay| {
                 Ok(json!({"eventsDeleted":relay.purge(&room,now())?}))
             })
             .await
         }
-        Some(Control::Status { v: 1 }) => work(&host, |relay| relay.status()).await,
+        Some(Control::Status { v: 1 }) => {
+            let snapshot = host.clone();
+            work(&host, move |relay| snapshot.status(relay)).await
+        }
         Some(Control::Publish { v: 1, room, events })
             if !events.is_empty() && events.len() <= 2 =>
         {
             let feeds = host.live.clone();
-            work(&host, move |relay| {
-                let committed = relay.publish_closing_events(&room, &events, now())?;
+            let metrics = host.metrics.clone();
+            let started = Instant::now();
+            let count = events.len() as u64;
+            metrics.received.fetch_add(count, Ordering::Relaxed);
+            exclusive(&host, move |relay| {
+                let committed = relay
+                    .publish_closing_events(&room, &events, now())
+                    .inspect_err(|_| {
+                        metrics.refused.fetch_add(count, Ordering::Relaxed);
+                    })?;
+                metrics.record(started);
                 let mut accepted = Vec::with_capacity(committed.len());
                 for (outcome, live) in committed {
+                    metrics.accepted(outcome);
                     accepted.push(live.event.id.to_hex());
                     if outcome != PutOutcome::Duplicate {
                         feeds.publish(live);
@@ -834,6 +892,14 @@ async fn control(mut stream: UnixStream, host: Host) {
         }
         _ => Err(RoomError::Invalid),
     };
+    if sync {
+        let counter = if result.is_ok() {
+            &host.metrics.renewals
+        } else {
+            &host.metrics.rejected_syncs
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
     if changed {
         host.changes
             .send_modify(|generation| *generation = generation.wrapping_add(1));
@@ -944,7 +1010,7 @@ pub async fn run(args: Args) -> Result<(), HostError> {
                 break;
             },
             _ = tick.tick() => {
-                let _ = work(&host, |relay| relay.expire(now())).await;
+                let _ = exclusive(&host, |relay| relay.expire(now())).await;
                 if let Some(report) = host.refusals.report(host.limits.connections) {
                     // Standard error may be a pipe that has closed; the
                     // report is never worth a panic.

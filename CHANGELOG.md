@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-13
+
+- Member writes to separate rooms can commit concurrently. The relay
+  accounts for their shared byte limit without querying every other
+  database on each write. It checks the grant again after waiting.
+- The private status reply adds aggregate connection, delivery, refusal,
+  latency, queue, database and supervisor lease metrics.
+- Added four-room load and previous-release checks, a configurable
+  24-hour soak, simulated network interruption and offline restore tests.
+  The database schema and authenticated WebSocket protocol are unchanged.
+
 ## 0.8.4 - 2026-12-13
 
 - `wok-roomd` now queues live events separately for each room and door. A

@@ -5,6 +5,7 @@
 //!
 //! This is the core, with no socket of its own: [`crate::host`] puts it
 //! behind a loopback WebSocket listener and a local control socket.
+mod storage;
 use nostr::{event::Event, filter::Filter};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use thiserror::Error;
@@ -162,8 +163,8 @@ impl Subscription {
 pub struct RoomRelay {
     root: PathBuf,
     salt: [u8; 32],
-    metadata: Connection,
-    stores: BTreeMap<String, SqliteEventStore>,
+    metadata: Mutex<Connection>,
+    stores: storage::Storage,
     rooms: HashMap<String, RoomSpec>,
     grants: HashMap<(String, String), DeviceGrant>,
     asks: HashMap<(String, String), u64>,
@@ -263,8 +264,8 @@ impl RoomRelay {
         let mut relay = Self {
             root: root.into(),
             salt,
-            metadata,
-            stores: BTreeMap::new(),
+            metadata: Mutex::new(metadata),
+            stores: storage::Storage::default(),
             rooms: HashMap::new(),
             grants: HashMap::new(),
             asks: HashMap::new(),
@@ -290,7 +291,7 @@ impl RoomRelay {
                 if relay.stores.len() >= max_rooms {
                     return Err(RoomError::Full);
                 }
-                relay.stores.insert(hash.into(), relay.open_store(hash)?);
+                relay.stores.insert(hash.into(), relay.open_store(hash)?)?;
             }
         }
         Ok(relay)
@@ -325,11 +326,16 @@ impl RoomRelay {
         )?)
     }
     fn closed(&self, room: &str, now: u64) -> Result<bool> {
-        Ok(self.metadata.query_row(
-            "SELECT count(*) FROM closed WHERE room_hash=? AND closed_at>?",
-            params![self.hash(room), sql_time(now.saturating_sub(HORIZON))?],
-            |row| row.get::<_, i64>(0),
-        )? != 0)
+        Ok(self
+            .metadata
+            .lock()
+            .map_err(|_| RoomError::Unavailable)?
+            .query_row(
+                "SELECT count(*) FROM closed WHERE room_hash=? AND closed_at>?",
+                params![self.hash(room), sql_time(now.saturating_sub(HORIZON))?],
+                |row| row.get::<_, i64>(0),
+            )?
+            != 0)
     }
     /// The supervisor sends its whole current snapshot. Validation and opening
     /// any new store finish before the allowlist and short lease change.
@@ -378,7 +384,7 @@ impl RoomRelay {
                 if self.stores.len() >= self.max_rooms {
                     return Err(RoomError::Full);
                 }
-                self.stores.insert(hash.clone(), self.open_store(&hash)?);
+                self.stores.insert(hash.clone(), self.open_store(&hash)?)?;
             }
         }
         self.rooms = next_rooms;
@@ -397,10 +403,15 @@ impl RoomRelay {
     }
     fn check(&self, access: &Access, now: u64, write: bool) -> Result<()> {
         self.live()?;
-        if self.closed(&access.room, now)? {
-            return Err(RoomError::Closed);
-        }
-        let room = self.rooms.get(&access.room).ok_or(RoomError::Removed)?;
+        // Synchronisation checks tombstones before installing rooms. Purge
+        // removes the room under the same exclusive snapshot lock.
+        let Some(room) = self.rooms.get(&access.room) else {
+            return Err(if self.closed(&access.room, now)? {
+                RoomError::Closed
+            } else {
+                RoomError::Removed
+            });
+        };
         if room.ends.is_some_and(|end| end <= now) {
             return Err(RoomError::Closed);
         }
@@ -458,10 +469,45 @@ impl RoomRelay {
     pub fn still_authorised(&self, access: &Access, now: u64) -> bool {
         self.check(access, now, false).is_ok()
     }
+    pub(crate) fn lease_remaining_ms(&self) -> u64 {
+        self.lease.map_or(0, |until| {
+            until.saturating_duration_since(Instant::now()).as_millis() as u64
+        })
+    }
+
+    pub(crate) fn file_bytes(&self) -> Result<(u64, u64)> {
+        let (mut database, mut wal) = (0u64, 0u64);
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let path = name.strip_suffix("-wal").unwrap_or(&name);
+            if path != "closed.sqlite"
+                && !path
+                    .strip_prefix("room-")
+                    .and_then(|s| s.strip_suffix(".sqlite"))
+                    .is_some_and(key)
+            {
+                continue;
+            }
+            // A checkpoint can remove the WAL during this sample.
+            let size = match entry.metadata() {
+                Ok(info) if info.is_file() => info.len(),
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if path == name {
+                database = database.saturating_add(size);
+            } else {
+                wal = wal.saturating_add(size);
+            }
+        }
+        Ok((database, wal))
+    }
+
     pub fn status(&self) -> Result<Value> {
-        let used = self.stores.values().try_fold(0u64, |total, store| {
-            store.logical_bytes().map(|n| total.saturating_add(n))
-        })?;
+        let used = self.stores.used()?;
         Ok(
             json!({"rooms":self.rooms.len(),"devices":self.grants.len(),"usedBytes":used,"leaseActive":self.live().is_ok()}),
         )
@@ -475,17 +521,57 @@ impl RoomRelay {
         self.check(access, now, true)?;
         let pending = self.validate(access, event, now)?;
         let put = Self::prepare(access, event, now)?;
-        let store = self.writable_store(&access.room)?;
-        let outcome = store
-            .put_prepared_batch(std::slice::from_ref(&put))
-            .pop()
-            .ok_or(RoomError::Unavailable)??;
+        let (outcome, _order) =
+            self.stores
+                .write(&self.hash(&access.room), self.max_bytes, |db| {
+                    self.check(access, now, true)?;
+                    Self::put(db, &put)
+                })?;
         // An ask that failed to commit must not open a right to answer.
         if let Some(end) = pending {
             self.asks
                 .insert((access.room.clone(), access.key.clone()), end);
         }
         Ok((outcome, Live::new(access, put)))
+    }
+
+    fn put(db: &SqliteEventStore, put: &PreparedPut) -> Result<PutOutcome> {
+        Ok(db
+            .put_prepared_batch(std::slice::from_ref(put))
+            .pop()
+            .ok_or(RoomError::Unavailable)??)
+    }
+
+    /// Admitted members do not change the pending asks. Keep the room lock
+    /// through fan-out so two writers cannot reverse the order of commits.
+    pub(crate) fn publish_member(
+        &self,
+        access: &Access,
+        event: &Event,
+        clock: impl Fn() -> u64,
+        deliver: impl FnOnce(Live),
+    ) -> Result<PutOutcome> {
+        if access.door != Door::Room {
+            return Err(RoomError::Invalid);
+        }
+        let now = clock();
+        self.check(access, now, true)?;
+        self.validate(access, event, now)?;
+        let put = Self::prepare(access, event, now)?;
+        let (outcome, _order) =
+            self.stores
+                .write(&self.hash(&access.room), self.max_bytes, |db| {
+                    let at = clock();
+                    self.check(access, at, true)?;
+                    if at != now {
+                        self.validate(access, event, at)?;
+                    }
+                    Self::put(db, &put)
+                })?;
+        if outcome != PutOutcome::Duplicate {
+            deliver(Live::new(access, put));
+        }
+        Ok(outcome)
     }
 
     fn prepare(access: &Access, event: &Event, now: u64) -> Result<PreparedPut> {
@@ -530,16 +616,20 @@ impl RoomRelay {
         match events {
             [event] => {
                 let put = prepare(event)?;
-                let outcome = self
-                    .writable_store(room)?
-                    .put_prepared_batch(std::slice::from_ref(&put))
-                    .pop()
-                    .ok_or(RoomError::Unavailable)??;
+                let (outcome, _order) =
+                    self.stores.write(&self.hash(room), self.max_bytes, |db| {
+                        self.live()?;
+                        Self::put(db, &put)
+                    })?;
                 Ok(vec![(outcome, Live::new(&access, put))])
             }
             [one, two] => {
                 let pair = [prepare(one)?, prepare(two)?];
-                let results = self.writable_store(room)?.put_atomic_pair(&pair)?;
+                let (results, _order) =
+                    self.stores.write(&self.hash(room), self.max_bytes, |db| {
+                        self.live()?;
+                        Ok(db.put_atomic_pair(&pair)?)
+                    })?;
                 Ok(results
                     .into_iter()
                     .zip(pair)
@@ -611,19 +701,6 @@ impl RoomRelay {
         Ok(None)
     }
 
-    fn writable_store(&mut self, room: &str) -> Result<&mut SqliteEventStore> {
-        let hash = self.hash(room);
-        let other_bytes = self
-            .stores
-            .iter()
-            .filter(|(id, _)| **id != hash)
-            .try_fold(0u64, |total, (_, store)| {
-                store.logical_bytes().map(|n| total.saturating_add(n))
-            })?;
-        let store = self.stores.get_mut(&hash).ok_or(RoomError::Unavailable)?;
-        store.set_byte_ceiling(self.max_bytes.saturating_sub(other_bytes));
-        Ok(store)
-    }
     fn filter(&self, access: &Access, mut filter: Value) -> Result<Filter> {
         if access.door == Door::Ask {
             let object = filter.as_object_mut().ok_or(RoomError::Invalid)?;
@@ -645,10 +722,7 @@ impl RoomRelay {
             .into_iter()
             .map(|f| self.filter(access, f))
             .collect::<Result<Vec<_>>>()?;
-        let store = self
-            .stores
-            .get(&self.hash(&access.room))
-            .ok_or(RoomError::Unavailable)?;
+        let store = self.stores.get(&self.hash(&access.room))?;
         let mut page = Vec::new();
         let mut bytes = 0;
         store.query_stored_any_each(access.visibility(), &filters, now, &mut |row| {
@@ -665,10 +739,7 @@ impl RoomRelay {
     pub fn query(&self, access: &Access, filter: Value, now: u64) -> Result<Vec<Event>> {
         self.check(access, now, false)?;
         let filter = self.filter(access, filter)?;
-        let store = self
-            .stores
-            .get(&self.hash(&access.room))
-            .ok_or(RoomError::Unavailable)?;
+        let store = self.stores.get(&self.hash(&access.room))?;
         Ok(store.query(access.visibility(), &filter, now)?)
     }
     pub fn delivers(&self, access: &Access, live: &Live, filter: Value, now: u64) -> bool {
@@ -685,21 +756,20 @@ impl RoomRelay {
             return Err(RoomError::Invalid);
         }
         let hash = self.hash(room);
-        self.metadata.execute(
-            "INSERT OR IGNORE INTO closed(room_hash,closed_at) VALUES(?,?)",
-            params![hash, sql_time(now)?],
-        )?;
+        self.metadata
+            .get_mut()
+            .map_err(|_| RoomError::Unavailable)?
+            .execute(
+                "INSERT OR IGNORE INTO closed(room_hash,closed_at) VALUES(?,?)",
+                params![hash, sql_time(now)?],
+            )?;
         self.rooms.remove(room);
         self.grants.retain(|(r, _), _| r != room);
         self.asks.retain(|(r, _), _| r != room);
         if !self.stores.contains_key(&hash) && self.path(&hash).exists() {
-            self.stores.insert(hash.clone(), self.open_store(&hash)?);
+            self.stores.insert(hash.clone(), self.open_store(&hash)?)?;
         }
-        let count = match self.stores.get(&hash) {
-            Some(store) => store.purge_room_database()?,
-            None => 0,
-        };
-        self.stores.remove(&hash);
+        let count = self.stores.purge(&hash)?;
         match fs::remove_file(self.path(&hash)) {
             Ok(()) => (),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -708,18 +778,15 @@ impl RoomRelay {
         Ok(count)
     }
     pub fn expire(&mut self, now: u64) -> Result<()> {
-        for store in self.stores.values() {
-            for _ in 0..32 {
-                if store.expire(now)? < MAX_EXPIRE_EVENTS {
-                    break;
-                }
-            }
-        }
+        self.stores.expire(now)?;
         self.asks.retain(|_, end| *end > now);
-        self.metadata.execute(
-            "DELETE FROM closed WHERE closed_at<=?",
-            [sql_time(now.saturating_sub(HORIZON))?],
-        )?;
+        self.metadata
+            .get_mut()
+            .map_err(|_| RoomError::Unavailable)?
+            .execute(
+                "DELETE FROM closed WHERE closed_at<=?",
+                [sql_time(now.saturating_sub(HORIZON))?],
+            )?;
         Ok(())
     }
 }
@@ -779,6 +846,88 @@ mod tests {
             tags.push(vec!["p".into(), recipient]);
         }
         event(keys, kind, "ciphertext fixture", tags)
+    }
+    #[test]
+    fn parallel_rooms_share_one_ceiling_and_recover_the_charge() {
+        let dir = TempDir::new().unwrap();
+        let mut relay = RoomRelay::open(dir.path(), 8_000_000, 0, 2).unwrap();
+        let device = Keys::generate();
+        let rooms = ["01".repeat(32), "02".repeat(32)];
+        let specs = rooms.each_ref().map(|room| spec(room, &device)).to_vec();
+        let grants = rooms.each_ref().map(|room| grant(room, &device)).to_vec();
+        relay
+            .synchronise(specs.clone(), grants.clone(), NOW)
+            .unwrap();
+        let member = rooms
+            .each_ref()
+            .map(|room| auth(&relay, room, &device, "room").unwrap());
+        let note = message(&device, 1460, None);
+        let used = |r: &RoomRelay| r.status().unwrap()["usedBytes"].as_u64().unwrap();
+        // A held writer in room A must not stall a write or query in B.
+        let held = relay.stores.get(&relay.hash(&rooms[0])).unwrap();
+        relay
+            .publish_member(&member[1], &note, || NOW, |_| {})
+            .unwrap();
+        assert_eq!(relay.query(&member[1], json!({}), NOW).unwrap().len(), 1);
+        drop(held);
+        let charge = used(&relay);
+        assert!(charge > 0);
+        relay.expire(NOW + 601).unwrap();
+        assert_eq!(used(&relay), 0);
+
+        // Spend the last bytes from two threads. Both events fit separately.
+        relay.max_bytes = charge;
+        let ready = std::sync::Barrier::new(2);
+        let write = |access: &Access| {
+            ready.wait();
+            relay.publish_member(access, &note, || NOW, |_| {})
+        };
+        let results = std::thread::scope(|scope| {
+            let a = scope.spawn(|| write(&member[0]));
+            let b = scope.spawn(|| write(&member[1]));
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        let winner = results
+            .iter()
+            .position(|r| matches!(r, Ok(PutOutcome::Stored)))
+            .unwrap();
+        assert!(matches!(
+            results[1 - winner],
+            Err(RoomError::Store(EventStoreError::Full))
+        ));
+        assert_eq!(used(&relay), charge);
+        drop(relay);
+        let mut relay = RoomRelay::open(dir.path(), charge, 0, 2).unwrap();
+        assert_eq!(used(&relay), charge);
+        relay.synchronise(specs, grants, NOW).unwrap();
+        assert_eq!(relay.purge(&rooms[winner], NOW).unwrap(), 1);
+        assert_eq!(used(&relay), 0);
+        relay
+            .publish_member(&member[1 - winner], &note, || NOW, |_| {})
+            .unwrap();
+        assert_eq!(used(&relay), charge);
+    }
+
+    #[test]
+    fn access_is_checked_again_after_waiting_for_a_writer() {
+        let dir = TempDir::new().unwrap();
+        let mut relay = RoomRelay::open(dir.path(), 8_000_000, 0, 1).unwrap();
+        let room = "01".repeat(32);
+        let device = Keys::generate();
+        relay
+            .synchronise(vec![spec(&room, &device)], vec![grant(&room, &device)], NOW)
+            .unwrap();
+        let member = auth(&relay, &room, &device, "room").unwrap();
+        let note = message(&device, 1460, None);
+        let time = std::cell::Cell::new(NOW);
+        let result = relay.publish_member(
+            &member,
+            &note,
+            || time.replace(NOW + 3600),
+            |_| panic!("delivered after expiry"),
+        );
+        assert!(matches!(result, Err(RoomError::Expired)));
+        assert_eq!(relay.status().unwrap()["usedBytes"], 0);
     }
     /// A room's store is named by SHA-256 of the salt followed by the room id.
     /// Data directories written before this crate existed depend on that
