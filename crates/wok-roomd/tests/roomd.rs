@@ -236,9 +236,18 @@ async fn a_started_relay_serves_only_what_its_control_socket_was_told() {
     assert_eq!(mode(&node.private().join("rooms")), 0o700);
 
     // Nothing has been synchronised: no lease, so nobody gets in.
-    let status = command(&node.socket(), json!({"v":1,"op":"status"}))
+    let mut status = command(&node.socket(), json!({"v":1,"op":"status"}))
         .await
         .unwrap();
+    let metrics = status["result"]
+        .as_object_mut()
+        .unwrap()
+        .remove("metrics")
+        .unwrap();
+    assert_eq!(metrics["activeConnections"], 0);
+    assert_eq!(metrics["leaseRemainingMs"], 0);
+    assert_eq!(metrics["eventsStored"], 0);
+    assert_eq!(metrics["writeLatencyUs"]["samples"], 0);
     assert_eq!(
         status,
         json!({"v":1,"ok":true,"result":{"rooms":0,"devices":0,"usedBytes":0,"leaseActive":false}})
@@ -373,3 +382,6 @@ fn the_command_line_refuses_what_it_cannot_run_safely() {
     assert!(said.contains("control path is not a socket"));
     assert_eq!(std::fs::read(node.socket()).unwrap(), b"not a socket");
 }
+
+#[path = "roomd/qualification.rs"]
+mod qualification;

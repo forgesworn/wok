@@ -175,3 +175,60 @@ async fn refused_closing_pair_leaves_no_history_or_live_event_and_can_be_retried
     write(&mut client, json!(["REQ","marker",{"limit":0}])).await;
     assert_eq!(receive(&mut client).await, json!(["EOSE", "marker"]));
 }
+
+#[tokio::test]
+async fn private_status_counts_writes_catches_up_and_omits_identifiers() {
+    let m = Member::new().await;
+    let mut client = m.connect().await;
+    let event = note(&m.device, 1460, now(), 3);
+    for _ in 0..2 {
+        write(&mut client, json!(["EVENT", event])).await;
+        assert_eq!(receive(&mut client).await[2], true);
+    }
+    write(&mut client, json!(["REQ", "private-subscription", {}])).await;
+    assert_eq!(receive(&mut client).await[0], "EVENT");
+    assert_eq!(receive(&mut client).await[0], "EOSE");
+    let mut writer = m.connect().await;
+    write(
+        &mut writer,
+        json!(["EVENT", note(&m.device, 1460, now(), 4)]),
+    )
+    .await;
+    assert_eq!(receive(&mut writer).await[2], true);
+    assert_eq!(receive(&mut client).await[0], "EVENT");
+    let mut invalid = event.clone();
+    invalid.content = "invalid signature".into();
+    write(&mut writer, json!(["EVENT", invalid])).await;
+    assert_eq!(receive(&mut writer).await[2], false);
+    let bad = command(&m.node, json!({"v":1,"op":"sync","rooms":[],"grants":[
+        {"room":m.room,"device":m.device.public_key().to_hex(),"read":true,"write":true,"expires":now()+60}
+    ]})).await;
+    assert_eq!(bad["ok"], false);
+    let status = command(&m.node, json!({"v":1,"op":"status"})).await;
+    let text = status.to_string();
+    for secret in [
+        &m.room,
+        &m.device.public_key().to_hex(),
+        &m.inviter.public_key().to_hex(),
+        &event.id.to_hex(),
+        "private-subscription",
+        "127.0.0.1",
+        "sqlite",
+        "note 3",
+    ] {
+        assert!(!text.contains(secret));
+    }
+    let metrics = &status["result"]["metrics"];
+    assert_eq!(metrics["activeConnections"], 2);
+    assert_eq!(metrics["eventsReceived"], 4);
+    assert_eq!(metrics["eventsStored"], 2);
+    assert_eq!(metrics["duplicates"], 1);
+    assert_eq!(metrics["eventsDelivered"], 2);
+    assert_eq!(metrics["refusals"]["event"], 1);
+    assert_eq!(metrics["writeLatencyUs"]["samples"], 3);
+    assert_eq!(metrics["leaseRenewals"], 1);
+    assert_eq!(metrics["leaseRefusals"], 1);
+    assert!(metrics["databaseBytes"].as_u64().unwrap() > 0);
+    assert!(metrics["walBytes"].is_u64());
+    assert!(metrics["leaseRemainingMs"].as_u64().unwrap() > 0);
+}
