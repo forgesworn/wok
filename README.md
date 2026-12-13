@@ -55,14 +55,22 @@ operator. Whoever runs an instance operates it; see
 
 ## Storage compatibility
 
-The store is at schema version 5: version 4, the format Bothy's event store
-writes today, with one more index. A version 4 store, an existing Bothy event
-database included, opens and is upgraded at its first open with this build,
-which builds the index; the store is marked version 5 only once the index is
-there. After that, builds that know only version 4, current Bothy builds
-among them, refuse it. An older build refuses a newer schema rather than
-downgrading it in place; going back is an export with the newer build and an
-import with the older one.
+This candidate uses schema version 6. Opening version 4 first builds the
+kind index introduced in version 5. Opening either version adds a table
+for local receipts, two indexes and accounting triggers. The table and
+version change commit together. Older builds refuse the upgraded database.
+Use disposable databases for testing. Export and import can move ordinary
+events back to an older version. They deliberately omit local receipts.
+
+Hosts can opt in to local receipt delivery by providing an inbox policy on
+the sheltered door. The host recognises the exact authenticated route,
+checks the device grant at each deposit, and restricts the keeper's pull
+to a single bounded filter. Depositing alone grants no read access. The
+store checks signatures, freshness, retention and capacity. It keeps local
+receipts out of live delivery, ordinary event queries, counts and replica
+reconciliation. The expiry sweep shares its existing per-call work limit
+across events and receipts. Hosts without a policy keep the ordinary relay
+behaviour.
 
 ## Performance
 

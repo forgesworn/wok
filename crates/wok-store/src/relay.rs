@@ -142,9 +142,41 @@ pub trait GuestAuthority: Send + Sync {
     fn subscribe_issuers(&self) -> tokio::sync::watch::Receiver<u64>;
 }
 
+/// The host's fingerprint of the device's current grants and their earliest
+/// expiry. A changed grant set requires a fresh connection and AUTH.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InboxAccess {
+    pub digest: [u8; 32],
+    pub expires_at: u64,
+}
+
+/// Optional local delivery policy. Only a sheltered session with an exact
+/// signed relay URL can reach this interface. The host recognises the route,
+/// rechecks the grant under its installation lock, and chooses the recipient.
+pub trait InboxPolicy: Send + Sync {
+    fn access(&self, route: &Url, device: &PublicKey, now: u64) -> Option<InboxAccess>;
+    fn deposit(
+        &self,
+        store: &dyn crate::LocalInbox,
+        device: &PublicKey,
+        access: InboxAccess,
+        event: &Event,
+        now: u64,
+    ) -> Result<(), String>;
+    /// Recognise a single bounded filter for the authenticated keeper's own
+    /// page. Must be a pure shape check. The session checks authority again
+    /// before releasing the buffered results.
+    fn page(&self, route: &Url, keeper: &PublicKey, filter: &Value) -> Option<crate::InboxPage>;
+}
+
 /// Events that carry authority rather than content, such as a grant, which
 /// a door installs instead of storing.
 pub trait AuthorityEvents: Send + Sync {
+    /// Absent unless this host explicitly supports local deposits.
+    fn inbox(&self) -> Option<&dyn InboxPolicy> {
+        None
+    }
+
     /// Whether `event` is authority. Such an event is never stored on either
     /// partition: not from a sibling relay, and not through a write's recheck.
     fn is_authority(&self, event: &Event) -> bool;
@@ -158,6 +190,9 @@ pub trait AuthorityEvents: Send + Sync {
 
 /// An authority event and the session it arrived on.
 pub struct InstallRequest<'a> {
+    /// Present only on the sheltered door with a local store, an enabled
+    /// policy and exact (non-normalised) NIP-42 authentication.
+    pub inbox_route: Option<&'a Url>,
     pub event: &'a Event,
     pub visibility: Visibility,
     pub signature: SignatureCheck,
@@ -514,6 +549,8 @@ impl EventRelay {
             challenge: fresh_challenge(None),
             authenticated: BTreeSet::new(),
             authenticated_as_keeper: false,
+            exact_route: false,
+            depositor: None,
             access_refused: false,
             guest_snapshot: None,
             live_cache: None,
@@ -1027,6 +1064,10 @@ pub struct RelaySession {
     challenge: String,
     authenticated: BTreeSet<PublicKey>,
     authenticated_as_keeper: bool,
+    exact_route: bool,
+    // A deposit-only key never enters the ordinary authentication set.
+    // No read, publish, replica or keeper test can mistake it for a reader.
+    depositor: Option<(PublicKey, InboxAccess)>,
     /// An AUTH was refused for its key's access, under
     /// [`EventRelay::with_final_access_refusal`].
     access_refused: bool,
@@ -1725,6 +1766,9 @@ impl RelaySession {
     /// difference, so while this session lives its earliest grant expiry is
     /// the one it authenticated with. `None` for keepers and the public door.
     pub fn guest_expiry(&self) -> Option<u64> {
+        if let Some((_, access)) = self.depositor {
+            return Some(access.expires_at);
+        }
         self.guest_snapshot
             .as_ref()?
             .iter()
@@ -1733,6 +1777,13 @@ impl RelaySession {
     }
 
     pub fn authority_is_current(&self, now: u64) -> bool {
+        if let Some((device, access)) = self.depositor {
+            return now < access.expires_at
+                && self
+                    .inbox()
+                    .and_then(|p| p.access(&self.relay_url, &device, now))
+                    == Some(access);
+        }
         let Some(_) = self.identity() else {
             return true;
         };
@@ -1767,9 +1818,31 @@ impl RelaySession {
         replies
     }
 
-    /// Whether this socket has completed a successful keeper AUTH.
+    /// Whether the socket completed AUTH. This alone grants no read right.
     pub fn is_authenticated(&self) -> bool {
-        !self.authenticated.is_empty()
+        self.depositor.is_some() || !self.authenticated.is_empty()
+    }
+
+    /// The heartbeat must also keep a current write-only session alive.
+    /// Never use this to decide whether to send an event.
+    pub fn session_is_current(&self, now: u64) -> bool {
+        (self.depositor.is_some() || self.can_read_at(now)) && self.authority_is_current(now)
+    }
+
+    fn inbox(&self) -> Option<&dyn InboxPolicy> {
+        if self.visibility != Visibility::Sheltered {
+            return None;
+        }
+        self.relay.store.local_inbox()?;
+        self.relay.authority_events.as_ref()?.inbox()
+    }
+
+    fn inbox_page(&self, parts: &[Value]) -> Option<(PublicKey, crate::InboxPage)> {
+        if parts.len() != 3 || !self.exact_route || !self.authenticated_as_keeper {
+            return None;
+        }
+        let key = self.identity()?;
+        Some((key, self.inbox()?.page(&self.relay_url, &key, &parts[2])?))
     }
 
     /// Spend one inbound WebSocket frame from the rolling minute allowance.
@@ -1929,7 +2002,9 @@ impl RelaySession {
         let replies = match parts.first().and_then(Value::as_str) {
             Some("AUTH") if parts.len() == 2 => self.authenticate(&parts[1], now),
             Some("EVENT") if parts.len() == 2 => return self.publish(&parts[1], now),
-            Some("REQ") if parts.len() == 3 && sink.is_some() => {
+            Some("REQ")
+                if parts.len() == 3 && sink.is_some() && self.inbox_page(parts).is_none() =>
+            {
                 self.request_streaming(parts, now, sink.unwrap())
             }
             Some("REQ") if parts.len() >= 3 => self.request(parts, now),
@@ -1968,6 +2043,9 @@ impl RelaySession {
             .and_then(Value::as_str)
             .filter(|s| s.len() == 64)
             .unwrap_or("");
+        if self.depositor.is_some() {
+            return vec![ok(id, false, "restricted: deposit identity is locked")];
+        }
         let Ok(event) = serde_json::from_value::<Event>(value.clone()) else {
             return self.auth_failure(id, "invalid: authentication event");
         };
@@ -2025,7 +2103,19 @@ impl RelaySession {
                     .filter(|scopes| !scopes.is_empty())
             })
             .flatten();
+        let exact_route = relay[0][1] == self.relay_url.as_str();
         if !keeper && guest_scopes.is_none() {
+            if exact_route
+                && self.authenticated.is_empty()
+                && let Some(access) = self
+                    .inbox()
+                    .and_then(|p| p.access(&self.relay_url, &event.pubkey, now))
+                && access.expires_at > now
+            {
+                self.depositor = Some((event.pubkey, access));
+                self.access_refused = false;
+                return vec![ok(id, true, "")];
+            }
             if self.relay.final_access_refusal && self.authenticated.is_empty() {
                 // Nothing prompts a stock client to sign again, and the
                 // challenge it answered is still the one to answer.
@@ -2036,6 +2126,7 @@ impl RelaySession {
             return self.auth_failure(id, NO_ACCESS);
         }
         self.access_refused = false;
+        self.exact_route = exact_route;
         self.authenticated.insert(event.pubkey);
         self.authenticated_as_keeper = keeper;
         self.guest_snapshot = guest_scopes;
@@ -2147,10 +2238,34 @@ impl RelaySession {
         now: u64,
         valid_until: &mut u64,
     ) -> Option<Vec<String>> {
+        if let Some((device, access)) = self.depositor {
+            let reply = match (self.inbox(), self.relay.store.local_inbox()) {
+                (Some(policy), Some(store))
+                    if now < access.expires_at
+                        && signature != SignatureCheck::Failed
+                        && !is_protected(event)
+                        && event.verify().is_ok()
+                        && !self
+                            .relay
+                            .authority_events
+                            .as_ref()
+                            .is_some_and(|a| a.is_authority(event)) =>
+                {
+                    policy.deposit(store, &device, access, event, now)
+                }
+                _ => Err("restricted: local deposit refused".into()),
+            };
+            return Some(vec![match reply {
+                Ok(()) => ok(id, true, ""),
+                Err(reason) => ok(id, false, &reason),
+            }]);
+        }
         if let Some(events) = &self.relay.authority_events
             && events.is_authority(event)
         {
             let request = InstallRequest {
+                inbox_route: (self.exact_route && self.inbox().is_some())
+                    .then_some(&self.relay_url),
                 event,
                 visibility: self.visibility,
                 signature,
@@ -2247,6 +2362,37 @@ impl RelaySession {
             }
         }
         found.extend(merged.into_values());
+        if let Some((keeper, page)) = self.inbox_page(parts) {
+            let Some(store) = self.relay.store.local_inbox() else {
+                return vec![closed(id, "error: local inbox unavailable")];
+            };
+            if !self.authorised() {
+                return vec![closed(id, self.refusal())];
+            }
+            let Ok(local) = store.page(&keeper, page, now) else {
+                return vec![closed(id, "error: local inbox unavailable")];
+            };
+            for event in local {
+                if !filters[0].match_event(&event, MatchEventOptions::default()) {
+                    return vec![closed(id, "error: local inbox mismatch")];
+                }
+                let Ok(stored) = StoredEvent::from_event(&event) else {
+                    return vec![closed(id, "error: invalid local record")];
+                };
+                found.push(stored);
+            }
+            found.sort_unstable_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+            found.dedup_by(|a, b| a.id == b.id);
+            found.truncate(
+                filters[0]
+                    .limit
+                    .unwrap_or(MAX_QUERY_EVENTS)
+                    .min(MAX_QUERY_EVENTS),
+            );
+            if !self.authorised() {
+                return vec![closed(id, self.refusal())];
+            }
+        }
         if !self.can_read_at(now) {
             return vec![closed(id, self.refusal())];
         }

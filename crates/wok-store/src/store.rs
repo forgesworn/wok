@@ -5,6 +5,9 @@
 //! tags here. No event crosses partitions during query or deletion.
 //! This synchronous interface is called through `spawn_blocking` by transports.
 
+mod inbox;
+pub use inbox::*;
+
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
@@ -937,6 +940,11 @@ impl From<std::io::Error> for EventStoreError {
 /// The durable store a relay writes through and reads from.
 /// The byte ceiling rejects intake; it never evicts acknowledged events.
 pub trait EventStore: Send + Sync {
+    /// An optional, separately addressed local store. No ordinary write
+    /// or query is a substitute when this capability is absent.
+    fn local_inbox(&self) -> Option<&dyn LocalInbox> {
+        None
+    }
     fn put(
         &self,
         visibility: Visibility,
@@ -1740,6 +1748,7 @@ INSERT INTO usage VALUES(1,0);")?;
         tx.execute(sql, [])?;
     }
     create_charge_triggers(&tx)?;
+    tx.execute_batch(inbox::SCHEMA)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()
 }
@@ -2105,9 +2114,13 @@ PRAGMA user_version=2;"))?;
         // A version 4 store has just had `events_kind` built by `finish_v4`.
         // It is marked only once the index is there, so a kill before this
         // leaves it at 4 and the next open builds and marks it.
-        if version == 4 {
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        if matches!(version, 4 | 5) {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(inbox::SCHEMA)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
         }
+        inbox::validate(&conn)?;
         // Readers open last, once the schema is final and WAL is confirmed.
         let journal: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         let wal = journal.eq_ignore_ascii_case("wal");
@@ -2337,7 +2350,8 @@ PRAGMA user_version=3;";
 /// this version is refused by every earlier core: going back is an export
 /// and an import, not a downgrade. Version 5 is version 4 with
 /// `events_kind`; the open that builds the index then marks the store.
-pub const SCHEMA_VERSION: i64 = 5;
+/// Version 6 adds independent, charged local delivery receipts.
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Events copied per transaction by the upgrade to version 4.
 const UPGRADE_CHUNK_EVENTS: i64 = 20_000;
@@ -2675,6 +2689,7 @@ fn copy_and_switch(conn: &mut Connection, env: &UpgradeEnv<'_>) -> Result<(), Ev
             tx.execute_batch(&V4_BARRIER_TABLES.replace("{s}", "_v4"))?;
             tx.execute_batch(UPGRADE_SWITCH_SQL)?;
             create_charge_triggers(&tx)?;
+            tx.execute_batch(inbox::SCHEMA)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             Ok(true)
@@ -2810,7 +2825,8 @@ const EXPORT_PAGE: i64 = 1024;
 /// the basis of a host's export command. It opens the file read-only, so it never creates,
 /// migrates or changes a database (SQLite may still create its shared-memory
 /// file beside a write-ahead-log database). It refuses a missing file, a
-/// symlink and any schema but [`SCHEMA_VERSION`]. It reads in pages, each
+/// symlink and schemas outside versions 4 through [`SCHEMA_VERSION`].
+/// Local receipts never enter the export. It reads in pages, each
 /// its own short read transaction, so a running daemon can checkpoint
 /// between them however slowly `each` writes; an event written or deleted
 /// during the export may or may not be in it. Answers how many events it
@@ -2851,9 +2867,9 @@ pub fn export_stored(
                     supported: SCHEMA_VERSION,
                 });
             }
-            // Version 5 adds only an index, so a version 4 store's rows
-            // read the same.
-            if version != SCHEMA_VERSION && version != 4 {
+            // The ordinary event rows have the same format in versions
+            // 4, 5 and 6. Neither the kind index nor local receipts matter here.
+            if version != SCHEMA_VERSION && !matches!(version, 4 | 5) {
                 return Err(EventStoreError::Schema);
             }
             // An empty BLOB sorts before every 32-byte id.
@@ -3736,6 +3752,16 @@ impl SqliteEventStore {
         let used_before = usage(tx)?;
         if probe(
             tx,
+            "SELECT 1 FROM local_receipts WHERE id=?",
+            params![id],
+            |_| Ok(()),
+        )?
+        .is_some()
+        {
+            return Ok(Err(EventStoreError::Retired));
+        }
+        if probe(
+            tx,
             "SELECT 1 FROM events WHERE visibility=? AND id=?",
             params![scope, id],
             |_| Ok(()),
@@ -4106,6 +4132,9 @@ impl SqliteEventStore {
 }
 
 impl EventStore for SqliteEventStore {
+    fn local_inbox(&self) -> Option<&dyn LocalInbox> {
+        Some(self)
+    }
     fn expire(&self, now: u64) -> Result<usize, EventStoreError> {
         let mut conn = self.lock()?;
         // Expiry has its own deadline, rather than inheriting the history
@@ -4120,7 +4149,17 @@ impl EventStore for SqliteEventStore {
         // Do not interrupt commit with a timer that began before the DELETE.
         // On an interrupted statement the transaction drops and rolls back.
         self.budget.disarm();
-        let removed = removed?;
+        let mut removed = removed?;
+        if removed < MAX_EXPIRE_EVENTS {
+            removed += tx.execute(
+                "DELETE FROM local_receipts WHERE id IN (SELECT id FROM local_receipts
+                 INDEXED BY local_expiry WHERE expires_at<=? ORDER BY expires_at LIMIT ?)",
+                params![
+                    now.min(i64::MAX as u64) as i64,
+                    (MAX_EXPIRE_EVENTS - removed) as i64
+                ],
+            )?;
+        }
         tx.commit()?;
         if removed > 0 {
             self.checkpoint_after_reclaim(&conn);
@@ -6274,9 +6313,9 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
     }
 
     /// A version 4 store, today's layout without `events_kind`, opens at
-    /// version 5 with the index built and answers as it did.
+    /// the current version with the index built and answers as it did.
     #[test]
-    fn a_version_4_store_opens_at_version_5_with_the_kind_index() {
+    fn a_version_4_store_opens_with_the_kind_index_and_local_receipts() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("events.sqlite");
         let key = Keys::generate();
@@ -6300,8 +6339,10 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
         assert_eq!(before.len(), 10);
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("DROP INDEX events_kind; PRAGMA user_version=4;")
-                .unwrap();
+            conn.execute_batch(
+                "DROP TABLE local_receipts; DROP INDEX events_kind; PRAGMA user_version=4;",
+            )
+            .unwrap();
         }
         // The rows read the same at either version, so either exports.
         let export = || export_stored(&path, Visibility::Public, NOW, |_| Ok(())).unwrap();
@@ -6326,13 +6367,13 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
         let path = tmp.path().join("future.sqlite");
         {
             let db = Connection::open(&path).unwrap();
-            db.execute_batch("CREATE TABLE saved(value); INSERT INTO saved VALUES('untouched'); PRAGMA user_version=6;").unwrap();
+            db.execute_batch("CREATE TABLE saved(value); INSERT INTO saved VALUES('untouched'); PRAGMA user_version=7;").unwrap();
         }
         let refused = SqliteEventStore::open(&path, 1000);
         assert!(matches!(
             refused,
             Err(EventStoreError::NewerSchema {
-                found: 6,
+                found: 7,
                 supported: SCHEMA_VERSION
             })
         ));
@@ -6348,7 +6389,7 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            6
+            7
         );
     }
 

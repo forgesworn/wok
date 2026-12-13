@@ -1416,7 +1416,7 @@ async fn serve_connected(
                 if socket.send(Message::Ping(Vec::new().into())).await.is_err() { return NORMAL; }
                 next_heartbeat = tokio::time::Instant::now() + state.door.timings.heartbeat;
                 let outcome = apply(session, state, |s| {
-                    if s.can_read_at(now()) && s.authority_is_current(now()) {
+                    if s.session_is_current(now()) {
                         (vec![], false)
                     } else {
                         (s.close_subscriptions("restricted: sheltered authority changed"), true)
