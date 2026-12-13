@@ -234,8 +234,8 @@ behind a proxy, a mobile network or a particular phone.
 ### Load, interruption and recovery
 
 `scripts/check-roomd` checks a Linux x86-64 candidate against the pinned
-0.8.4 archive and executable digests. On another platform set
-`WOK_PREVIOUS_ROOMD` to the absolute path of a verified 0.8.4 binary.
+0.9.0 archive and executable digests. On another platform set
+`WOK_PREVIOUS_ROOMD` to the absolute path of a verified 0.9.0 binary.
 The comparison alternates versions on the same host, discards a warm-up
 and flags a median slowdown over 25% across five runs of 128 clients in
 four rooms. The timed interval runs from the first writes until all
