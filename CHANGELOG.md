@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `wok-ws` sends an already committed event's acknowledgement before
+  returning that event to its publisher through a live subscription,
+  even when the connection has spent its Tokio scheduling budget.
+
 - The room relay soak now defaults to 30 minutes. CI continues to run a
   65-second sample. Set `WOK_SOAK_SECONDS` to choose another duration.
 

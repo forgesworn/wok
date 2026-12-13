@@ -890,7 +890,11 @@ impl InFlight {
     /// connection has in flight, so the batch is bounded by the cap.
     fn landed(&mut self) -> Vec<String> {
         let mut replies = Vec::new();
-        while let Some(Some(more)) = self.next().now_or_never() {
+        // Tokio can make an already answered oneshot yield when the task's
+        // cooperative budget runs out. Treating that as an outstanding write
+        // lets the event overtake its OK. Only this bounded, non-blocking
+        // drain may finish the turn without spending further budget.
+        while let Some(Some(more)) = tokio::task::unconstrained(self.next()).now_or_never() {
             replies.extend(more);
         }
         replies
@@ -3493,6 +3497,42 @@ mod tests {
         assert!(PEAK_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) <= MAX_INFLIGHT_WRITES);
         routes.shutdown();
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_ready_ok_is_taken_before_live_delivery_even_at_the_end_of_a_turn() {
+        let tmp = TempDir::new().unwrap();
+        let key = Keys::generate();
+        let store = held_store(&tmp, false);
+        let relay = Arc::new(EventRelay::new(
+            store as Arc<dyn EventStore>,
+            Arc::new(Owner(key.public_key())),
+        ));
+        let mut session = keeper_session(&relay, &key);
+        let mut in_flight = InFlight::new();
+        let note = event(&key, 1, now(), "mine", vec![]);
+        let write = pending_write(&mut session, &note);
+        assert!(in_flight.start(write).await.is_empty());
+        relay.flush();
+
+        // A live batch may have consumed the task's last cooperative tick.
+        // The writer has already answered, so this turn must still send OK.
+        let replies = tokio::spawn(async move {
+            for _ in 0..1024 {
+                if !tokio::task::coop::has_budget_remaining() {
+                    break;
+                }
+                tokio::task::consume_budget().await;
+            }
+            assert!(!tokio::task::coop::has_budget_remaining());
+            in_flight.landed()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            replies,
+            [json!(["OK", note.id.to_hex(), true, ""]).to_string()]
+        );
     }
 
     /// The writer answers a whole batch at once. A connection takes every
