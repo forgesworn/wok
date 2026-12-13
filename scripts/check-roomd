@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compare a candidate with the pinned Linux x86-64 release, then run the
-# larger load cases and a short soak. Set WOK_SOAK_SECONDS=86400 for a day.
+# larger load cases and the 30-minute soak. WOK_SOAK_SECONDS overrides it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 scratch=$(mktemp -d)
@@ -21,5 +21,4 @@ if [[ -z "${WOK_PREVIOUS_ROOMD:-}" ]]; then
     export WOK_PREVIOUS_ROOMD="$scratch/$name/wok-roomd"
 fi
 test -x "$WOK_PREVIOUS_ROOMD"
-export WOK_SOAK_SECONDS="${WOK_SOAK_SECONDS:-65}"
 cargo test --locked --release -p wok-roomd --test roomd -- --include-ignored --test-threads=1 --nocapture

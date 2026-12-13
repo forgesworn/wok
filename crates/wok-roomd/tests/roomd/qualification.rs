@@ -351,10 +351,10 @@ fn resident_kib(pid: u32) -> u64 {
 }
 
 #[tokio::test]
-#[ignore = "24-hour soak of a separate relay process"]
+#[ignore = "30-minute soak of a separate relay process"]
 async fn room_soak() {
     let duration = Duration::from_secs(
-        std::env::var("WOK_SOAK_SECONDS").map_or(86400, |s| s.parse().unwrap()),
+        std::env::var("WOK_SOAK_SECONDS").map_or(30 * 60, |s| s.parse().unwrap()),
     );
     assert!(duration >= Duration::from_secs(10));
     let node = Node::new();
