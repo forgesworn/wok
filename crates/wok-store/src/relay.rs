@@ -142,9 +142,41 @@ pub trait GuestAuthority: Send + Sync {
     fn subscribe_issuers(&self) -> tokio::sync::watch::Receiver<u64>;
 }
 
+/// The host's fingerprint of the device's current grants and their earliest
+/// expiry. A changed grant set requires a fresh connection and AUTH.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InboxAccess {
+    pub digest: [u8; 32],
+    pub expires_at: u64,
+}
+
+/// Optional local delivery policy. Only a sheltered session with an exact
+/// signed relay URL can reach this interface. The host recognises the route,
+/// rechecks the grant under its installation lock, and chooses the recipient.
+pub trait InboxPolicy: Send + Sync {
+    fn access(&self, route: &Url, device: &PublicKey, now: u64) -> Option<InboxAccess>;
+    fn deposit(
+        &self,
+        store: &dyn crate::LocalInbox,
+        device: &PublicKey,
+        access: InboxAccess,
+        event: &Event,
+        now: u64,
+    ) -> Result<(), String>;
+    /// Recognise a single bounded filter for the authenticated keeper's own
+    /// page. Must be a pure shape check. The session checks authority again
+    /// before releasing the buffered results.
+    fn page(&self, route: &Url, keeper: &PublicKey, filter: &Value) -> Option<crate::InboxPage>;
+}
+
 /// Events that carry authority rather than content, such as a grant, which
 /// a door installs instead of storing.
 pub trait AuthorityEvents: Send + Sync {
+    /// Absent unless this host explicitly supports local deposits.
+    fn inbox(&self) -> Option<&dyn InboxPolicy> {
+        None
+    }
+
     /// Whether `event` is authority. Such an event is never stored on either
     /// partition: not from a sibling relay, and not through a write's recheck.
     fn is_authority(&self, event: &Event) -> bool;
@@ -158,6 +190,9 @@ pub trait AuthorityEvents: Send + Sync {
 
 /// An authority event and the session it arrived on.
 pub struct InstallRequest<'a> {
+    /// Present only on the sheltered door with a local store, an enabled
+    /// policy and exact (non-normalised) NIP-42 authentication.
+    pub inbox_route: Option<&'a Url>,
     pub event: &'a Event,
     pub visibility: Visibility,
     pub signature: SignatureCheck,
@@ -514,6 +549,8 @@ impl EventRelay {
             challenge: fresh_challenge(None),
             authenticated: BTreeSet::new(),
             authenticated_as_keeper: false,
+            exact_route: false,
+            depositor: None,
             access_refused: false,
             guest_snapshot: None,
             live_cache: None,
@@ -1027,6 +1064,10 @@ pub struct RelaySession {
     challenge: String,
     authenticated: BTreeSet<PublicKey>,
     authenticated_as_keeper: bool,
+    exact_route: bool,
+    // A deposit-only key never enters the ordinary authentication set.
+    // No read, publish, replica or keeper test can mistake it for a reader.
+    depositor: Option<(PublicKey, InboxAccess)>,
     /// An AUTH was refused for its key's access, under
     /// [`EventRelay::with_final_access_refusal`].
     access_refused: bool,
@@ -1769,6 +1810,9 @@ impl RelaySession {
     /// difference, so while this session lives its earliest grant expiry is
     /// the one it authenticated with. `None` for keepers and the public door.
     pub fn guest_expiry(&self) -> Option<u64> {
+        if let Some((_, access)) = self.depositor {
+            return Some(access.expires_at);
+        }
         self.guest_snapshot
             .as_ref()?
             .iter()
@@ -1777,6 +1821,13 @@ impl RelaySession {
     }
 
     pub fn authority_is_current(&self, now: u64) -> bool {
+        if let Some((device, access)) = self.depositor {
+            return now < access.expires_at
+                && self
+                    .inbox()
+                    .and_then(|p| p.access(&self.relay_url, &device, now))
+                    == Some(access);
+        }
         let Some(_) = self.identity() else {
             return true;
         };
@@ -1811,9 +1862,31 @@ impl RelaySession {
         replies
     }
 
-    /// Whether this socket has completed a successful keeper AUTH.
+    /// Whether the socket completed AUTH. This alone grants no read right.
     pub fn is_authenticated(&self) -> bool {
-        !self.authenticated.is_empty()
+        self.depositor.is_some() || !self.authenticated.is_empty()
+    }
+
+    /// The heartbeat must also keep a current write-only session alive.
+    /// Never use this to decide whether to send an event.
+    pub fn session_is_current(&self, now: u64) -> bool {
+        (self.depositor.is_some() || self.can_read_at(now)) && self.authority_is_current(now)
+    }
+
+    fn inbox(&self) -> Option<&dyn InboxPolicy> {
+        if self.visibility != Visibility::Sheltered {
+            return None;
+        }
+        self.relay.store.local_inbox()?;
+        self.relay.authority_events.as_ref()?.inbox()
+    }
+
+    fn inbox_page(&self, parts: &[Value]) -> Option<(PublicKey, crate::InboxPage)> {
+        if parts.len() != 3 || !self.exact_route || !self.authenticated_as_keeper {
+            return None;
+        }
+        let key = self.identity()?;
+        Some((key, self.inbox()?.page(&self.relay_url, &key, &parts[2])?))
     }
 
     /// Spend one inbound WebSocket frame from the rolling minute allowance.
@@ -1973,7 +2046,9 @@ impl RelaySession {
         let replies = match parts.first().and_then(Value::as_str) {
             Some("AUTH") if parts.len() == 2 => self.authenticate(&parts[1], now),
             Some("EVENT") if parts.len() == 2 => return self.publish(&parts[1], now),
-            Some("REQ") if parts.len() == 3 && sink.is_some() => {
+            Some("REQ")
+                if parts.len() == 3 && sink.is_some() && self.inbox_page(parts).is_none() =>
+            {
                 self.request_streaming(parts, now, sink.unwrap())
             }
             Some("REQ") if parts.len() >= 3 => self.request(parts, now),
@@ -2012,6 +2087,9 @@ impl RelaySession {
             .and_then(Value::as_str)
             .filter(|s| s.len() == 64)
             .unwrap_or("");
+        if self.depositor.is_some() {
+            return vec![ok(id, false, "restricted: deposit identity is locked")];
+        }
         let Ok(event) = serde_json::from_value::<Event>(value.clone()) else {
             return self.auth_failure(id, "invalid: authentication event");
         };
@@ -2069,7 +2147,19 @@ impl RelaySession {
                     .filter(|scopes| !scopes.is_empty())
             })
             .flatten();
+        let exact_route = relay[0][1] == self.relay_url.as_str();
         if !keeper && guest_scopes.is_none() {
+            if exact_route
+                && self.authenticated.is_empty()
+                && let Some(access) = self
+                    .inbox()
+                    .and_then(|p| p.access(&self.relay_url, &event.pubkey, now))
+                && access.expires_at > now
+            {
+                self.depositor = Some((event.pubkey, access));
+                self.access_refused = false;
+                return vec![ok(id, true, "")];
+            }
             if self.relay.final_access_refusal && self.authenticated.is_empty() {
                 // Nothing prompts a stock client to sign again, and the
                 // challenge it answered is still the one to answer.
@@ -2080,6 +2170,7 @@ impl RelaySession {
             return self.auth_failure(id, NO_ACCESS);
         }
         self.access_refused = false;
+        self.exact_route = exact_route;
         self.authenticated.insert(event.pubkey);
         self.authenticated_as_keeper = keeper;
         self.guest_snapshot = guest_scopes;
@@ -2191,10 +2282,34 @@ impl RelaySession {
         now: u64,
         valid_until: &mut u64,
     ) -> Option<Vec<String>> {
+        if let Some((device, access)) = self.depositor {
+            let reply = match (self.inbox(), self.relay.store.local_inbox()) {
+                (Some(policy), Some(store))
+                    if now < access.expires_at
+                        && signature != SignatureCheck::Failed
+                        && !is_protected(event)
+                        && event.verify().is_ok()
+                        && !self
+                            .relay
+                            .authority_events
+                            .as_ref()
+                            .is_some_and(|a| a.is_authority(event)) =>
+                {
+                    policy.deposit(store, &device, access, event, now)
+                }
+                _ => Err("restricted: local deposit refused".into()),
+            };
+            return Some(vec![match reply {
+                Ok(()) => ok(id, true, ""),
+                Err(reason) => ok(id, false, &reason),
+            }]);
+        }
         if let Some(events) = &self.relay.authority_events
             && events.is_authority(event)
         {
             let request = InstallRequest {
+                inbox_route: (self.exact_route && self.inbox().is_some())
+                    .then_some(&self.relay_url),
                 event,
                 visibility: self.visibility,
                 signature,
@@ -2259,6 +2374,9 @@ impl RelaySession {
             Ok(setup) => setup,
             Err(replies) => return replies,
         };
+        if let Some((keeper, page)) = self.inbox_page(parts) {
+            return self.request_inbox(setup, keeper, page, now);
+        }
         let mut bytes = 0;
         let mut replies = Vec::new();
         let escaped = escaped_subscription(setup.id);
@@ -2284,6 +2402,61 @@ impl RelaySession {
             Err(EventStoreError::Query) => vec![closed(setup.id, TOO_LARGE)],
             Err(_) => vec![closed(setup.id, "error: stored events unavailable")],
         }
+    }
+
+    /// Only a keeper's exact inbox filter combines stored events with
+    /// local receipts. Buffer both sources until the final authority check.
+    fn request_inbox(
+        &mut self,
+        setup: ReqSetup<'_>,
+        keeper: PublicKey,
+        page: crate::InboxPage,
+        now: u64,
+    ) -> Vec<String> {
+        let id = setup.id;
+        if setup.access != RequestAccess::AllEvents || !self.authorised() {
+            return vec![closed(id, self.refusal())];
+        }
+        let Some(store) = self.relay.store.local_inbox() else {
+            return vec![closed(id, "error: local inbox unavailable")];
+        };
+        let filter = &setup.filters[0];
+        let mut found = match self.relay.store.query_stored(self.visibility, filter, now) {
+            Ok(events) => events,
+            Err(EventStoreError::Query) => return vec![closed(id, TOO_LARGE)],
+            Err(_) => return vec![closed(id, "error: stored events unavailable")],
+        };
+        let Ok(local) = store.page(&keeper, page, now) else {
+            return vec![closed(id, "error: local inbox unavailable")];
+        };
+        for event in local {
+            if !filter.match_event(&event, MatchEventOptions::default()) {
+                return vec![closed(id, "error: local inbox mismatch")];
+            }
+            let Ok(stored) = StoredEvent::from_event(&event) else {
+                return vec![closed(id, "error: invalid local record")];
+            };
+            found.push(stored);
+        }
+        found.sort_unstable_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+        found.dedup_by(|a, b| a.id == b.id);
+        let limit = filter
+            .limit
+            .unwrap_or(MAX_QUERY_EVENTS)
+            .min(page.limit)
+            .min(MAX_QUERY_EVENTS);
+        let escaped = escaped_subscription(id);
+        let mut replies = Vec::new();
+        let mut bytes = 0;
+        for event in found.into_iter().take(limit) {
+            let reply = escaped_event_frame(&escaped, &event.json);
+            bytes += reply.len();
+            if bytes > MAX_REQ_REPLY_BYTES {
+                return vec![closed(id, TOO_LARGE)];
+            }
+            replies.push(reply);
+        }
+        self.finish_request(setup, now, replies)
     }
 
     /// NIP-45. The same filters as `REQ`, answered with one number: no
@@ -3004,6 +3177,117 @@ mod tests {
             panic!("a REQ is answered without a write");
         };
         (sent, replies)
+    }
+
+    #[test]
+    fn a_keeper_page_merges_local_and_regular_rows_before_releasing_any_reply() {
+        use crate::{Allowance, Deposit, InboxLimits, InboxPage, LocalInbox};
+        struct Pages;
+        impl AuthorityEvents for Pages {
+            fn inbox(&self) -> Option<&dyn InboxPolicy> {
+                Some(self)
+            }
+            fn is_authority(&self, _: &Event) -> bool {
+                false
+            }
+            fn install(&self, _: &InstallRequest<'_>) -> Option<Result<(), String>> {
+                None
+            }
+        }
+        impl InboxPolicy for Pages {
+            fn access(&self, _: &Url, _: &PublicKey, _: u64) -> Option<InboxAccess> {
+                None
+            }
+            fn deposit(
+                &self,
+                _: &dyn LocalInbox,
+                _: &PublicKey,
+                _: InboxAccess,
+                _: &Event,
+                _: u64,
+            ) -> Result<(), String> {
+                unreachable!("read-only test policy")
+            }
+            fn page(&self, _: &Url, keeper: &PublicKey, filter: &Value) -> Option<InboxPage> {
+                (*filter == json!({"kinds":[1059],"#p":[keeper.to_hex()],"limit":2})).then_some(
+                    InboxPage {
+                        kind: 1059,
+                        since: 0,
+                        until: NOW,
+                        limit: 2,
+                    },
+                )
+            }
+        }
+        let tmp = TempDir::new().unwrap();
+        let owner = Keys::generate();
+        let second = Keys::generate();
+        let recipient = owner.public_key();
+        let access = Arc::new(Access(RwLock::new([recipient, second.public_key()].into())));
+        let db = Arc::new(
+            SqliteEventStore::open(&tmp.path().join("events.sqlite"), 10_000_000).unwrap(),
+        );
+        let tags = [vec!["p".into(), recipient.to_hex()]];
+        let latest = event(&owner, 1059, NOW, "regular", &tags);
+        let oldest = event(&owner, 1059, NOW - 2, "older", &tags);
+        let local = event(&owner, 1059, NOW - 1, "local", &tags);
+        for e in [&oldest, &latest] {
+            db.put(Visibility::Sheltered, e, NOW).unwrap();
+        }
+        let cap = Allowance {
+            items: 4,
+            bytes: 32_768,
+        };
+        db.deposit(Deposit {
+            actor: &recipient,
+            recipient: &recipient,
+            grant_id: [1; 16],
+            event: &local,
+            now: NOW,
+            limits: InboxLimits {
+                ttl: 120,
+                max_age: 60,
+                future_skew: 5,
+                window: 30,
+                per_window: cap,
+                per_grant: cap,
+                per_actor: cap,
+                per_recipient: cap,
+                total: cap,
+            },
+        })
+        .unwrap();
+        let relay = Arc::new(EventRelay::new(db, access).with_authority_events(Arc::new(Pages)));
+        let mut keeper = session(&relay, Visibility::Sheltered);
+        auth(&mut keeper, &owner);
+        let req = json!(["REQ", "page", {"kinds":[1059],"#p":[recipient.to_hex()],"limit":2}]);
+        let (sent, replies) = stream(&mut keeper, req.clone());
+        assert!(sent.is_empty());
+        let buffered = send(&mut keeper, req.clone());
+        assert_eq!(
+            replies
+                .iter()
+                .map(|r| serde_json::from_str::<Value>(r).unwrap())
+                .collect::<Vec<_>>(),
+            buffered
+        );
+        assert_eq!(
+            buffered,
+            vec![
+                json!(["EVENT", "page", latest]),
+                json!(["EVENT", "page", local]),
+                json!(["EOSE", "page"])
+            ]
+        );
+        let mut other = session(&relay, Visibility::Sheltered);
+        auth(&mut other, &second);
+        let (streamed, trailing) = stream(&mut other, req);
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(&streamed[1]).unwrap(),
+            json!(["EVENT", "page", oldest])
+        );
+        assert_eq!(trailing, vec![frame(json!(["EOSE", "page"]))]);
     }
 
     #[test]
