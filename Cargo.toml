@@ -40,7 +40,7 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1.48", default-features = false }
 # The client half of the door's tests: the version axum's `ws` feature links.
-tokio-tungstenite = "0.29"
+tokio-tungstenite = "0.30"
 tower = { version = "0.5.2", features = ["util"] }
 tracing = "0.1"
 url = "2.5"
