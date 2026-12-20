@@ -77,11 +77,12 @@ Success is exit status zero, operational failure is 1 and usage or configuration
 error is 2. A finished backup contains `manifest.json` with format version 1,
 the relay type, snapshot time and file digests, plus a `COMPLETE` digest
 of the manifest. These SHA-256 checks detect damage. They cannot establish
-who supplied a backup. Restore only
-from a trusted copy. The destination appears by a single rename from a
-private sibling after verification. After interruption, check that the
-command has stopped. Discard only its abandoned `.wok-staging-<pid>-<stamp>`
-directory, then retry with a fresh name. A failure after rename can leave
+who supplied a backup. Restore only from a trusted copy.
+
+The destination appears by a single rename from a private sibling after
+verification. After interruption, check that the command has stopped.
+Discard only its abandoned `.wok-staging-<pid>-<stamp>` directory, then
+retry with a fresh name. A failure after rename can leave
 the requested destination in place. Keep it isolated and use a fresh name
 for the retry. Neither command replaces an existing destination.
 
@@ -103,6 +104,7 @@ digests against the staged bytes. It repeats the database checks before
 publishing the recovered directory. A missing file, altered checksum,
 unexpected file, incompatible schema or bad total fails recovery. Retain
 the original data until the recovery has been verified.
+
 Restore verifies the stored charges against the rows. It has no live capacity
 policy. Check volume free space, room count and configured ceilings before
 starting the daemon. It will enforce the current settings. The authority
@@ -111,8 +113,8 @@ Reconcile the grants themselves against trusted records.
 
 1. Establish the changes since the backup from an independent, current
    record. Room tombstones expire after 30 days. Include removals,
-   closed rooms, expired access and revoked
-   grants. If this record is incomplete, keep the instance isolated.
+   closed rooms, expired access and revoked grants. If this record is
+   incomplete, keep the instance isolated.
    Rolling back can otherwise revive purged data or revoked access.
 2. For rooms, start an isolated `wok-roomd` with `--data` set to the restored
    directory. Point its supervisor at the new private control socket.
@@ -126,8 +128,7 @@ Reconcile the grants themselves against trusted records.
    removals with the relay stopped. If `wokd remove --id` exits 3, a missing
    event has no new bar against republication. This includes events first
    created after the snapshot. Resolve any such gaps before proceeding.
-   Before exposing
-   any listener to clients, use an isolated keeper connection to replay
+   Before exposing a listener, use an isolated keeper connection to replay
    subsequent signed revocations and reconcile the active grants. Check that
    withdrawn guests cannot authenticate or read the affected rooms.
 4. Using authorised test clients, compare the exact expected retained event

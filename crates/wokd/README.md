@@ -6,6 +6,10 @@ keepers can sign room-scoped grants for guests. ForgeSworn publishes the
 software and runs no instance of it. Whoever runs one operates it, and is
 responsible for it.
 
+See [live backup and offline recovery](../../BACKUP.md) for the local
+`wokd backup` and `wokd restore` commands. Keep the current keeper
+configuration and revocation records separately.
+
 ## What it does
 
 - Every read, write, count and reconciliation needs NIP-42 authentication as

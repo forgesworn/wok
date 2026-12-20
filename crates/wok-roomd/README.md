@@ -38,12 +38,11 @@ socket. On anything else the binary says so and exits.
   including a missing expiry. Any supplied expiry must still be valid and
   respect the room's end. The ask door always requires an expiry.
   Ephemeral events go to matching live subscriptions and are never stored.
-- History and live delivery check the allowlist again: a page of history
-  when the node reads it, live events when the connection matches what has
-  queued for it, up to 64 at a time. While either is written, any change
-  to the allowlist, and a quarter of a second passing, checks again. A device whose grant is withdrawn or has expired,
-  a room that is closed, or a supervisor that has stopped renewing: each
-  ends the connection within about a quarter of a second.
+- History and live delivery check the current allowlist at the start of
+  each batch, on a supervisor change and at least every 250 ms during a
+  long send. Idle connections wake when the supervisor changes the
+  snapshot or the earliest grant, room or lease deadline arrives. A
+  missing renewal closes an idle connection even without new traffic.
 - A room's database is named by a salted hash of its id, so the directory
   does not list room ids.
 - While it runs it writes at most one line a minute to standard error, and
@@ -51,8 +50,9 @@ socket. On anything else the binary says so and exits.
   how many and why, never a key, a room id or an address. It sends nothing
   anywhere: no telemetry, no update check, no contact with ForgeSworn.
 
-It answers `EVENT`, `REQ` and `CLOSE`. There is no `COUNT`, no negentropy
-and no NIP-11 document.
+Both doors answer `EVENT`, `REQ` and `CLOSE`. The room door also offers
+[history paging and NIP-77 reconciliation](RECOVERY.md). It has no `COUNT`
+or NIP-11 document.
 
 ## What somebody who has not been admitted can do
 
@@ -92,7 +92,7 @@ wok-roomd --data ./private/rooms --control ./private/relay.sock \
 | `--max-bytes` | The most all rooms together may store. No default. |
 | `--min-free-bytes` | Free space intake leaves on the volume. No default. |
 | `--max-rooms` | The most rooms at once, 1 to 64. Default 32. |
-| `--max-connections` | The most WebSocket connections at once, 1 to 256, of which three quarters may be at the ask door, so members keep at least a quarter. Default 128. Each open room uses one connection per device. Each connection checks its access four times a second against the shared supervisor snapshot. Measure idle and burst load on your node before raising the default. |
+| `--max-connections` | The most WebSocket connections at once, 1 to 256, of which three quarters may be at the ask door, so members keep at least a quarter. Default 128. Each open room uses one connection per device. Measure idle and burst load on your node before raising the default. |
 | `--local-test` | Allow a `ws://` URL, for a test on one machine. The listener stays on loopback. |
 
 The process serves plain `ws://` on loopback. A TLS proxy in front owns the
@@ -117,6 +117,23 @@ towards `--max-bytes` and `--max-rooms` and are still swept for expired
 events, whether or not the new list names them. A store goes only when its
 room is purged.
 
+## Stopping and recovery
+
+SIGTERM and Ctrl-C stop intake. The relay signals existing sessions to
+close between requests, allows up to six seconds for accepted operations
+and acknowledgements, removes the control socket and gives the runtime
+up to two more seconds for blocking tasks. Budget extra time for process
+startup and shutdown in a supervisor. An `OK` for a stored event follows
+commit. An ephemeral event still has no durable copy. If the connection
+ends before `OK`, the outcome is uncertain. Reconnect, authenticate, check
+history and retry the same signed bytes for an event still eligible to
+be stored. A retained duplicate is acknowledged without a second live
+delivery. Reconstruct the allowlist and limits from current supervisor
+records on every restart. There is no active lease until a successful sync.
+
+Use the [operator backup and restore guide](../../BACKUP.md) for live
+copies and offline recovery. Reconcile purges before admitting users.
+
 ## Local control
 
 The supervisor connects to the control socket, writes one JSON document of
@@ -130,7 +147,10 @@ process's job to verify a keeper's signed grants before it passes them on.
   - A room is `room` and `inviter` (64 lower-case hex characters each) and
     `ends` (Unix seconds, at most 30 days ahead, or `null`). `existing: true`
     marks a room moved here with its history, whose older events may have no
-    expiry.
+    expiry. Optional `maxBytes` is a positive integer up to the node
+    ceiling. Omit it to use the node ceiling. Send the desired limit on
+    **every** sync. Older binaries reject unknown fields, so upgrade
+    the relay before adding this field.
   - A grant is `room`, `device`, `expires` (at most 90 days ahead), `read`
     and `write`.
   - A list that fails any check changes nothing, and neither does one that
@@ -151,13 +171,27 @@ process's job to verify a keeper's signed grants before it passes them on.
   `leaseActive` and `metrics`. The control socket is the only place to
   read these totals. There is no public metrics endpoint.
 
-A `sync` replaces the whole snapshot. Purge, maintenance, closing events and
-ask writes also take exclusive access. Member writes to separate rooms can
-commit in parallel. Each writer reserves up to 1 MiB of spare quota and
-returns unused space after commit. Larger writes and writers near the
-ceiling wait for the exact balance. A room's charge is read at open, after
-a write and on expiry. Rooms omitted from a snapshot still count until
-purged. The database format is unchanged.
+### Sharing capacity across rooms
+
+A room's `maxBytes` covers both doors and supervisor publications. The
+node ceiling always applies. For example, on a 100 MiB node give each of
+two rooms `52428800` bytes to protect a 50 MiB share for each. Include
+all stores, even rooms omitted from the latest snapshot, when budgeting.
+A ceiling alone creates no reservation. If ceilings exceed the node
+limit in total, free space is shared first come, first served. A volume
+running low on space can stop intake earlier. Lowering a ceiling preserves
+existing history and permits reclamation. Expiry and purge return space
+to the node. Omission leaves a store and its charge in place.
+
+A member writer takes up to 16 already queued events from one room,
+up to 1 MiB of prepared work, with an oversized first event taken alone.
+It never waits to fill the group. It reserves up to 1 MiB of logical
+headroom per event, checks access after waiting and returns unused
+space after commit. Near the node ceiling, writers wait for the exact
+balance. Closing pairs keep their separate atomic transaction. Independent
+room writes can proceed together. History uses SQLite read snapshots.
+Expiry takes at most 128 removals from one room per turn, rotates to
+the next room and releases exclusive access between turns.
 
 ### Reading the private metrics
 
@@ -170,10 +204,32 @@ Snapshots can include work in progress. They contain no identifiers.
 | `eventsReceived`, `eventsStored`, `duplicates`, `ephemeral` | Submitted events including closing events, new durable writes, accepted repeats and ephemeral accepts |
 | `eventsDelivered` | Successful history and live frame sends, once per matching subscription |
 | `writeLatencyUs` | Nearest-rank p50, p95 and p99 in microseconds for the last 1,024 accepted write requests including queueing, with sample count. Empty percentiles are null. A closing pair is one request |
+| `queryLatencyUs`, `deliveryLatencyUs`, `expiryLatencyUs` | The same window and units for history or reconciliation work, writing a ready burst, and one expiry turn |
+| `idleChecks` | Connection checks triggered by supervisor changes and access deadlines, including renewals |
+| `storage` | Node ceiling, logical bytes remaining after reservations, volume bytes above the free-space floor, number of capped rooms, member queue and group commit statistics |
+| `forecast` | Separate logical quota and physical volume trends computed from private status requests |
 | `queueDepth`, `queueLimit`, `peakReaderBacklog`, `laggedConnections` | Largest current room or ask queue, capacity per queue, highest observed reader backlog and connections closed after lag |
 | `databaseBytes`, `walBytes` | Total lengths of the metadata and room SQLite files and their write-ahead logs. `usedBytes` remains the logical quota charge |
 | `leaseRemainingMs`, `leaseRenewals`, `leaseRefusals` | Time left on the supervisor lease, successful syncs including the first, and rejected sync requests |
 | `refusals` | Counts by capacity, address rate, ask capacity, silence, authentication, frame rate, event or subscription refusal |
+
+Under `storage`, compare `remainingBytes` with `availableBytes`. The latter
+is null if volume information is unavailable. `pendingMemberWrites` is
+the number waiting to join a batch. `peakPendingMemberWrites`,
+`peakBatchEvents` and `memberBatches` describe process lifetime activity.
+`queue` records time from enqueue to receiving a turn for each member
+event. `commit` times SQLite work per group. Both give `samples`,
+`totalMicros` and `maxMicros`.
+
+Request `status` at least twice, at least 60 seconds apart, to establish a
+trend. `forecast.logical` uses changes in charged bytes. `forecast.physical`
+uses changes in free volume bytes, including other applications. A trend
+reports `state`, `bytesPerSecond` and `secondsRemaining`. A completed rate
+is reused between minute samples. After restart or reclamation the rate
+needs fresh observations. Flat or unknown growth gives a null time, and
+exhausted headroom gives zero. A missing volume sample clears its trend.
+These are projections at the last observed rate. A room can reach its
+own ceiling sooner.
 
 A new `REQ` with the same subscription id replaces its previous filters.
 If the replacement is refused, `CLOSED` ends the old subscription too. Each
@@ -246,6 +302,22 @@ The reconnect test drops a WebSocket, changes its simulated proxy address,
 checks missed history and tries again after withdrawal. The recovery test
 copies a stopped data directory, including its salt and tombstones, starts
 a fresh relay and checks that access still requires a new supervisor lease.
+
+For a separate comparison of competing publishers and a quiet neighbour,
+set `WOK_BASE_ROOMD` to the absolute path of an earlier comparable build
+and run the following on an otherwise quiet host.
+
+```sh
+ulimit -n 10240
+cargo test --release --locked -p wok-roomd --test roomd contention::four_room_contention -- --ignored --nocapture
+```
+
+The harness checks every delivery against the published IDs, compares
+reader order and measures send-to-OK and send-to-reader latency. The
+256-connection idle phase includes one lease renewal in six seconds.
+Older binaries expose no check counter, so the harness estimates their
+timer checks from the 250 ms interval. CPU and resident memory come
+from the relay process via `ps`. A short sample can be below its resolution.
 
 The soak runs for 30 minutes by default. CI sets `WOK_SOAK_SECONDS=65`
 for a short sample. To run the soak alone, use the command below on a Unix

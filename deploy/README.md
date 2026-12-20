@@ -38,9 +38,12 @@ logging is disabled. Treat error logs as private operational data.
 
 Reload Nginx after placing renewed certificate files in `tls/` using
 `docker compose exec proxy nginx -s reload`. To stop the stack and retain
-the databases, use `docker compose down`. Back up both databases and the
-membership configuration together before upgrading. See the [wokd operator
-guide](../crates/wokd/README.md) for membership reload and storage details.
+the databases, use `docker compose down`. Before upgrading, keep a private
+copy of the current configuration and a consistent backup of both databases.
+See [live backup and offline recovery](../BACKUP.md) for the commands and
+the [wokd operator guide](../crates/wokd/README.md) for membership reload
+and storage details. A backup taken after a schema upgrade needs a compatible
+binary to restore it. Keep the pre-upgrade copy separately.
 
 ## Exercise the bundle locally
 

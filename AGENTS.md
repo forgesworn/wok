@@ -38,6 +38,7 @@ crates/
                      engine and the policy traits it asks
   wok-ws/
     src/lib.rs     - Door: the WebSocket doors, their budgets, Admission
+  wok-backup/      - daemon-only SQLite snapshots and verified offline restore
   wok-bench/       - store-level baselines and remote-relay comparison (not published)
   wok-roomd/       - Unix only; uses wok-store, not wok-ws
     src/relay.rs   - RoomRelay: rooms, device grants, the room and ask doors, purge
@@ -91,9 +92,9 @@ crates/
   `INDEXED BY`. `stable_plans_are_the_plans_bound_values_chose` compares the
   plans of the query shapes and of every statement the connections keep
   prepared; run a new query shape through it.
-- One query's shape is chosen from stored data: for a filter that names
-  `authors` and a tag, `SqliteEventStore::drive` counts the driving tag's
-  rows and picks the table that drives. That choice is part of the SQL
+- `SqliteEventStore::drive` estimates the driving tag for author and tag
+  filters. For short kind lists it can select `Drive::SparseKinds` after
+  bounded probes of `events_kind`. These choices are part of the SQL
   cache's key (`query_shape`). Anything else that changes the SQL for one
   filter shape must go into the key too, or the first query of a shape
   fixes the SQL for every later one; and every route must select what
