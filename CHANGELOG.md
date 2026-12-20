@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 - 2026-12-20
+
+**Before upgrading from 0.9.x**, stop the relay and keep a complete
+offline copy of its data and configuration. Opening an event store
+upgrades schema 5 to 6. Older releases refuse an upgraded store.
+To roll back, restore the pre-upgrade copy in a separate directory
+and reconcile later writes, removals and revocations before serving.
+See [backup and recovery](BACKUP.md).
 
 ### Reliable catch-up
 
