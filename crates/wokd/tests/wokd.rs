@@ -1478,3 +1478,6 @@ async fn a_guest_reads_a_burst_live_while_the_grants_change() {
 #[cfg(unix)]
 #[path = "support/tls_deploy.rs"]
 mod tls_deploy;
+
+#[path = "support/backup.rs"]
+mod backup;

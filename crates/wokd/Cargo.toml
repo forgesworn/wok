@@ -32,6 +32,7 @@ toml = { version = "1.2", default-features = false, features = ["parse", "serde"
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }
 url = { workspace = true }
+wok-backup = { path = "../wok-backup" }
 wok-store = { path = "../wok-store" }
 wok-ws = { path = "../wok-ws" }
 

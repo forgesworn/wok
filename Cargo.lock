@@ -2285,6 +2285,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
+name = "wok-backup"
+version = "0.9.1"
+dependencies = [
+ "hex",
+ "nostr",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.20",
+ "wok-store",
+]
+
+[[package]]
 name = "wok-bench"
 version = "0.9.1"
 dependencies = [
@@ -2310,6 +2325,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "hex",
+ "negentropy",
  "nostr",
  "rusqlite",
  "serde",
@@ -2320,6 +2336,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "url",
+ "wok-backup",
  "wok-store",
 ]
 
@@ -2383,6 +2400,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "wok-backup",
  "wok-store",
  "wok-ws",
 ]
