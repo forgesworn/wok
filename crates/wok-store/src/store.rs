@@ -4883,10 +4883,20 @@ impl SqliteEventStore {
             && let Some(kinds) = &filter.kinds
             && (2..=PROBE_KINDS).contains(&kinds.len())
         {
+            let unbounded = filter.since.is_none() && filter.until.is_none();
+            // The index probe can cost more than the entire time walk for
+            // a dated point lookup or a short window. Keep the original
+            // plan there. A single time bound alone can span the whole
+            // store, so still probe it for multi-row reads.
+            if (!unbounded && filter.limit == Some(1))
+                || matches!((filter.since, filter.until), (Some(start), Some(end))
+                    if end.as_secs().saturating_sub(start.as_secs()) <= 60)
+            {
+                return Ok(Drive::Rule);
+            }
             // A burst of clients opening the same busy room should not all
             // have to count a page. Remember one positive probe briefly.
-            // A dated query always estimates its own window.
-            let unbounded = filter.since.is_none() && filter.until.is_none();
+            // Never apply the hint to a dated query.
             if unbounded
                 && let Some((scope, kind, seen)) = self
                     .sql_cache
@@ -7147,6 +7157,22 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
             (rare, Drive::SparseKinds),
             (json!({"kinds":[1461,1461,1462]}), Drive::SparseKinds),
             (json!({"kinds":[1461,1462],"limit":3}), Drive::SparseKinds),
+            (
+                json!({"kinds":[1461,1462],"until":NOW-20,"limit":1}),
+                Drive::Rule,
+            ),
+            (
+                json!({"kinds":[7,1460],"since":NOW-19,"until":NOW,"limit":32}),
+                Drive::Rule,
+            ),
+            (
+                json!({"kinds":[1461,1462],"since":0,"until":NOW,"limit":16}),
+                Drive::SparseKinds,
+            ),
+            (
+                json!({"kinds":[1461,1462],"until":NOW,"limit":16}),
+                Drive::SparseKinds,
+            ),
             (json!({"kinds":[7,1460],"until":NOW-19}), Drive::SparseKinds),
             (json!({"kinds":[7,1460],"since":NOW-12}), Drive::SparseKinds),
             (
@@ -12027,6 +12053,22 @@ PRAGMA user_version=2;")).unwrap();
             }
         }
 
+        // Keep the addressed receipt cursor statement on a reader too.
+        db.history(
+            &keys[0].public_key(),
+            InboxPage {
+                kind: 1059,
+                since: 0,
+                until: NOW,
+                limit: 32,
+            },
+            &Filter::new().kind(Kind::from(1059u16)),
+            NOW,
+            Some(&cursor),
+            0,
+        )
+        .unwrap();
+
         // Everything the store's own connections prepared along the way,
         // with a small and a large number in every place: a limit of one and
         // a full page, a partition key and a value that is not one.
@@ -12037,6 +12079,7 @@ PRAGMA user_version=2;")).unwrap();
         held.sort();
         held.dedup();
         assert!(held.len() > 12, "{held:?}");
+        assert!(held.iter().any(|sql| sql.contains("INDEXED BY local_page")));
         assert!(
             held.iter().any(|sql| *sql == RARE_TAG_SQL[0]),
             "a reader counted a tag's rows"

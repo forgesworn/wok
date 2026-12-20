@@ -609,3 +609,95 @@ mod live_backup;
 mod drain;
 #[path = "recovery.rs"]
 mod recovery;
+
+/// Both supported comparison tags use schema 5. Make a store in the old
+/// process, open it in the new one and prove that going backwards is refused.
+#[tokio::test]
+#[ignore = "needs a schema 5 release binary"]
+async fn a_release_store_upgrades_without_renewing_access_or_losing_history() {
+    let previous = PathBuf::from(
+        std::env::var_os("WOK_PREVIOUS_ROOMD").expect("supply a schema 5 release binary"),
+    );
+    let node = Node::new();
+    let start_previous = || Daemon {
+        child: Command::new(&previous)
+            .args(node.arguments())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    };
+    let old = start_previous();
+    let start = Instant::now();
+    while command(&node.socket(), json!({"v":1,"op":"status"}))
+        .await
+        .is_none()
+    {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let room = "44".repeat(32);
+    let (inviter, device) = (Keys::generate(), Keys::generate());
+    let state = snapshot(&room, &inviter, &device);
+    sync(&node, &state).await;
+    let mut client = open(&node, &room, &device, 1).await;
+    let mut expected = Vec::new();
+    let time = now();
+    for n in 0..3 {
+        let event = message_at(&device, time, n);
+        publish(&mut client, &event).await;
+        expected.push(event.id.to_hex());
+    }
+    expected.sort();
+    send(&mut client, json!(["PAGE", "past", {}])).await;
+    assert_eq!(receive(&mut client).await[0], "NOTICE");
+    assert_eq!(
+        ordered_history(&mut client, "legacy", json!({})).await,
+        expected
+    );
+    drop(client);
+    old.signal("-TERM");
+    assert!(old.wait().success());
+    let store = std::fs::read_dir(node.private().join("rooms"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with("room-") && name.ends_with(".sqlite")
+        })
+        .unwrap();
+    let version = || {
+        rusqlite::Connection::open_with_flags(&store, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(version(), 5);
+    let new = node.start().await;
+    assert_eq!(login(&node, &room, &device).await[2], false);
+    sync(&node, &state).await;
+    let mut client = open(&node, &room, &device, 2).await;
+    send(&mut client, json!(["PAGE","past",{"limit":2}])).await;
+    let (mut ids, more) = read_page(&mut client, "past").await;
+    assert!(more);
+    send(&mut client, json!(["NEXT", "past"])).await;
+    let (last, more) = read_page(&mut client, "past").await;
+    assert!(!more);
+    ids.extend(last);
+    assert_eq!(ids, expected);
+    drop(client);
+    new.signal("-TERM");
+    assert!(new.wait().success());
+    assert_eq!(version(), 6);
+    assert!(!start_previous().wait().success());
+    assert_eq!(version(), 6);
+    let current = node.start().await;
+    sync(&node, &state).await;
+    let mut client = open(&node, &room, &device, 3).await;
+    assert_eq!(
+        ordered_history(&mut client, "legacy", json!({})).await,
+        expected
+    );
+    current.signal("-TERM");
+    assert!(current.wait().success());
+}

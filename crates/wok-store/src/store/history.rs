@@ -86,70 +86,100 @@ impl SqliteEventStore {
                 queries.push((q, n));
             }
         }
-        self.with_reader(|conn|{
-            let tx=conn.unchecked_transaction()?;
-            let mut keys=BTreeMap::<Key,Source>::new();
-            let mut stop=None;
-            for ((sql,values),n) in queries {
-                let mut stmt=tx.prepare_cached(&sql)?;
-                let mut rows=stmt.query(params_from_iter(values))?;
-                let mut count=0;
-                while let Some(row)=rows.next()? {
-                    let key=(Reverse(row.get(0)?),row.get(1)?);
+        self.with_reader(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut keys = BTreeMap::<Key, Source>::new();
+            let mut stop = None;
+            for ((sql, values), n) in queries {
+                let mut stmt = tx.prepare_cached(&sql)?;
+                let mut rows = stmt.query(params_from_iter(values))?;
+                let mut count = 0;
+                while let Some(row) = rows.next()? {
+                    let key = (Reverse(row.get(0)?), row.get(1)?);
                     // A short filter must not let a longer branch move the
                     // cursor past its first unreturned match.
-                    if count==n {
-                        stop=Some(stop.map_or(key,|old:Key|old.min(key)));
+                    if count == n {
+                        stop = Some(stop.map_or(key, |old: Key| old.min(key)));
                         break;
                     }
-                    keys.insert(key,Source::Event(row.get(2)?));
-                    count+=1;
+                    keys.insert(key, Source::Event(row.get(2)?));
+                    count += 1;
                 }
             }
-            if let Some((recipient,p))=inbox && bound>0 {
-                let mut stmt=tx.prepare_cached(RECEIPT_KEYS)?;
-                let mut rows=stmt.query(params![recipient.as_bytes(),p.kind, i64::try_from(p.since).map_err(|_|EventStoreError::Query)?,
-                    i64::try_from(p.until).map_err(|_|EventStoreError::Query)?,i64::try_from(now).map_err(|_|EventStoreError::Query)?,
-                    after.map_or(i64::MAX,|c|c.created_at),after.map_or(&[][..],|c|&c.id[..]),(bound+1) as i64])?;
-                while let Some(row)=rows.next()? {
-                    let key=(Reverse(row.get(0)?),row.get(1)?);
-                    keys.insert(key,Source::Receipt);
+            if let Some((recipient, p)) = inbox
+                && bound > 0
+            {
+                let mut stmt = tx.prepare_cached(RECEIPT_KEYS)?;
+                let mut rows = stmt.query(params![
+                    recipient.as_bytes(),
+                    p.kind,
+                    i64::try_from(p.since).map_err(|_| EventStoreError::Query)?,
+                    i64::try_from(p.until).map_err(|_| EventStoreError::Query)?,
+                    i64::try_from(now).map_err(|_| EventStoreError::Query)?,
+                    after.map_or(i64::MAX, |c| c.created_at),
+                    after.map_or(&[][..], |c| &c.id[..]),
+                    (bound + 1) as i64,
+                ])?;
+                while let Some(row) = rows.next()? {
+                    let key = (Reverse(row.get(0)?), row.get(1)?);
+                    keys.insert(key, Source::Receipt);
                 }
             }
-            let mut events=Vec::new();
-            let mut bytes=0usize;
-            let mut last=None;
-            let mut more=false;
-            for (key,source) in keys {
-                if events.len()==bound || stop.is_some_and(|end|key>=end) {more=true;break;}
-                let (Reverse(at),id)=key;
-                let json:String=match source {
-                    Source::Event(seq)=>tx.prepare_cached("SELECT json FROM events WHERE seq=? AND visibility=?")?
-                        .query_row(params![seq,visibility.key()],|r|r.get(0))?,
-                    Source::Receipt=>{
-                        let (recipient,p)=inbox.ok_or(EventStoreError::Corrupt)?;
-                        let text:String=tx.prepare_cached("SELECT json FROM local_receipts WHERE id=? AND recipient=? AND kind=?")?
-                            .query_row(params![id,recipient.as_bytes(),p.kind],|r|r.get(0))?;
-                        let event:Event=serde_json::from_str(&text).map_err(|_| EventStoreError::Corrupt)?;
-                        if event.verify().is_err() || event.kind.as_u16()!=p.kind || !filters[0].match_event(&event, MatchEventOptions::default()){
+            let mut events = Vec::new();
+            let mut bytes = 0usize;
+            let mut last = None;
+            let mut more = false;
+            for (key, source) in keys {
+                if events.len() == bound || stop.is_some_and(|end| key >= end) {
+                    more = true;
+                    break;
+                }
+                let (Reverse(at), id) = key;
+                let json: String = match source {
+                    Source::Event(seq) => tx
+                        .prepare_cached("SELECT json FROM events WHERE seq=? AND visibility=?")?
+                        .query_row(params![seq, visibility.key()], |r| r.get(0))?,
+                    Source::Receipt => {
+                        let (recipient, p) = inbox.ok_or(EventStoreError::Corrupt)?;
+                        let mut statement = tx.prepare_cached(
+                            "SELECT json FROM local_receipts WHERE id=? AND recipient=? AND kind=?",
+                        )?;
+                        let text: String = statement
+                            .query_row(params![id, recipient.as_bytes(), p.kind], |r| r.get(0))?;
+                        let event: Event =
+                            serde_json::from_str(&text).map_err(|_| EventStoreError::Corrupt)?;
+                        if event.verify().is_err()
+                            || event.kind.as_u16() != p.kind
+                            || !filters[0].match_event(&event, MatchEventOptions::default())
+                        {
                             return Err(EventStoreError::Corrupt);
                         }
                         text
                     }
                 };
-                bytes=bytes.saturating_add(json.len()).saturating_add(overhead);
-                if bytes>crate::relay::MAX_REQ_REPLY_BYTES {more=true;break;}
-                let event=StoredEvent::from_stored(json)?;
-                if i64::try_from(event.created_at).ok()!=Some(at) || hex_key(&event.id)!=Some(id) {
+                bytes = bytes.saturating_add(json.len()).saturating_add(overhead);
+                if bytes > crate::relay::MAX_REQ_REPLY_BYTES {
+                    more = true;
+                    break;
+                }
+                let event = StoredEvent::from_stored(json)?;
+                if i64::try_from(event.created_at).ok() != Some(at)
+                    || hex_key(&event.id) != Some(id)
+                {
                     return Err(EventStoreError::Corrupt);
                 }
                 events.push(event);
-                last=Some(HistoryCursor{created_at:at,id});
+                last = Some(HistoryCursor { created_at: at, id });
             }
             more |= stop.is_some();
-            if more && last.is_none(){return Err(EventStoreError::Query)}
+            if more && last.is_none() {
+                return Err(EventStoreError::Query);
+            }
             tx.commit()?;
-            Ok(HistoryPage{events,next:if more {last} else {None}})
+            Ok(HistoryPage {
+                events,
+                next: if more { last } else { None },
+            })
         })
     }
 }

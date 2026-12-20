@@ -206,3 +206,51 @@ fn keeper_walk_merges_129_local_receipts_with_sheltered_events_only() {
         regular.len()
     );
 }
+
+#[test]
+fn interrupted_inbox_creation_rolls_back_and_can_restart_on_versions_four_and_five() {
+    for version in [4, 5] {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("events.sqlite");
+        let db = store(&tmp);
+        let item = event(&Keys::generate(), 1460, NOW, "retained", &[]);
+        db.put(ROOM, &item, NOW).unwrap();
+        let charge = db.logical_bytes().unwrap();
+        drop(db);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("DROP TABLE local_receipts").unwrap();
+            if version == 4 {
+                conn.execute_batch("DROP INDEX events_kind").unwrap();
+            }
+            conn.pragma_update(None, "user_version", version).unwrap();
+            // Lose the connection at the last possible point before COMMIT.
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            conn.execute_batch(inbox::SCHEMA).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            assert_eq!(
+                conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                version
+            );
+            assert!(
+                !conn
+                    .prepare("SELECT 1 FROM sqlite_schema WHERE name='local_receipts'")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+        }
+        let db = store(&tmp);
+        assert_eq!(db.logical_bytes().unwrap(), charge);
+        assert_eq!(
+            walk(&db, &[Filter::new().kind(Kind::from(1460u16))], NOW),
+            [item.id.to_hex()]
+        );
+        assert!(verify_snapshot_accounting(&db.lock().unwrap()).unwrap());
+    }
+}
