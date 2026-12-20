@@ -156,7 +156,7 @@ fn stage(source: &Path, target: &Path, fill: impl FnOnce(&Path) -> Result<()>) -
     if work == target {
         return Err(Error::Destination);
     }
-    let mut builder = fs::DirBuilder::new();
+    let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
