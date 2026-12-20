@@ -7,16 +7,16 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 if [[ -z "${WOK_PREVIOUS_ROOMD:-}" ]]; then
     if [[ $(uname -sm) != 'Linux x86_64' ]]; then
-        echo "Set WOK_PREVIOUS_ROOMD to the verified 0.9.0 binary for this host" >&2
+        echo "Set WOK_PREVIOUS_ROOMD to the verified 0.9.1 binary for this host" >&2
         exit 1
     fi
-    name=wok-roomd-0.9.0-linux-x64
-    curl -fsSL --retry 3 "https://github.com/forgesworn/wok/releases/download/v0.9.0/$name.tar.gz" > "$scratch/archive"
+    name=wok-roomd-0.9.1-linux-x64
+    curl -fsSL --retry 3 "https://github.com/forgesworn/wok/releases/download/v0.9.1/$name.tar.gz" > "$scratch/archive"
     (
         cd "$scratch"
-        echo '47c8665b279af9dcf39580938d3b53f963ba9bbc9894b8820580a20662991f47  archive' | sha256sum -c -
+        echo '845675b20dc2da5d4b030e950b386a0f223f93bad7ab9dcf6cf1fe3c33a4f7f7  archive' | sha256sum -c -
         tar -xzf archive "$name/wok-roomd"
-        echo "485bf8988bf705d893f5313768b0b6f0816dda03b03f4e0a407d3178ba5789c3  $name/wok-roomd" | sha256sum -c -
+        echo "47658f6d70acee432621f73df2e460325ea60e78d7970c8216a0f60c12775c4e  $name/wok-roomd" | sha256sum -c -
     )
     export WOK_PREVIOUS_ROOMD="$scratch/$name/wok-roomd"
 fi

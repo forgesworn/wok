@@ -141,6 +141,55 @@ async fn another_rooms_burst_does_not_interrupt_a_quiet_reader() {
 }
 
 #[tokio::test]
+#[ignore = "fills the loopback socket buffers and waits for a write timeout"]
+async fn a_stalled_socket_releases_its_slot_while_another_reader_keeps_up() {
+    let m = Member::new().await;
+    let mut slow = m.connect().await;
+    let mut fast = m.connect().await;
+    let mut writer = m.connect().await;
+    for i in 0..16 {
+        let id = i.to_string();
+        write(&mut slow, json!(["REQ",id,{"limit":0}])).await;
+        assert_eq!(receive(&mut slow).await, json!(["EOSE", id]));
+    }
+    // Keep the stalled client open without draining any of its frames.
+    // Hold the spare permits so that the next one comes from a session.
+    let slots = &m.node.host.slots;
+    let _spares = slots
+        .acquire_many(slots.available_permits() as u32)
+        .await
+        .unwrap();
+    write(&mut fast, json!(["REQ","live",{"limit":0}])).await;
+    assert_eq!(receive(&mut fast).await, json!(["EOSE", "live"]));
+    let body = "x".repeat(150_000);
+    for i in 0..20 {
+        let event = signed(
+            &m.device,
+            1460,
+            &format!("{i}{body}"),
+            vec![vec!["expiration".into(), (now() + 600).to_string()]],
+        );
+        write(&mut writer, json!(["EVENT", event])).await;
+        let ok = receive(&mut writer).await;
+        assert_eq!(ok[1], event.id.to_hex());
+        assert_eq!(ok[2], true);
+        let frame = receive(&mut fast).await;
+        assert_eq!(frame[1], "live");
+        assert_eq!(frame[2]["id"], event.id.to_hex());
+    }
+    let _returned = tokio::time::timeout(Duration::from_secs(8), slots.acquire())
+        .await
+        .expect("stalled writer kept its slot")
+        .unwrap();
+    // Both active sockets must still work after the third one closes.
+    let last = note(&m.device, 1460, now(), 21);
+    write(&mut writer, json!(["EVENT", last])).await;
+    assert_eq!(receive(&mut writer).await[2], true);
+    assert_eq!(receive(&mut fast).await[2]["id"], last.id.to_hex());
+    drop(slow);
+}
+
+#[tokio::test]
 async fn refused_closing_pair_leaves_no_history_or_live_event_and_can_be_retried() {
     let m = Member::new().await;
     let mut client = m.connect().await;

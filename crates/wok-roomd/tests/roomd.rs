@@ -385,3 +385,6 @@ fn the_command_line_refuses_what_it_cannot_run_safely() {
 
 #[path = "roomd/qualification.rs"]
 mod qualification;
+
+#[path = "roomd/contention.rs"]
+mod contention;

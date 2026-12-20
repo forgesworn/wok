@@ -1,6 +1,41 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 - 2026-12-20
+
+**Before upgrading from 0.9.x**, stop the relay and keep a complete
+offline copy of its data and configuration. Opening an event store
+upgrades schema 5 to 6. Older releases refuse an upgraded store.
+To roll back, restore the pre-upgrade copy in a separate directory
+and reconcile later writes, removals and revocations before serving.
+See [backup and recovery](BACKUP.md).
+
+### Reliable catch-up
+
+- The room door offers `PAGE` and `NEXT` for history across timestamp
+  ties, plus bounded NIP-77 exchanges for admitted readers. Ordinary
+  `REQ` subscriptions keep their existing behaviour.
+- Sheltered hosts with a local inbox policy can page the keeper's private
+  receipts and ordinary results together. The store uses schema 6.
+- The supervised daemon drains accepted requests on SIGTERM and Ctrl-C.
+  After a restart the supervisor must establish a new lease.
+
+### Store and room performance
+
+- Short sparse kind lists can seek each kind in the existing index. The
+  store keeps the time walk for frequent kinds and scans active receipts
+  without unnecessary expiry index lookups.
+- The room relay groups ready writes, flushes ready delivery frames
+  together, serves history on independent readers and rotates expiry work
+  across rooms. Idle connections recheck on changes and deadlines.
+
+### Operator tools
+
+- Both programs gain local live backups and verified offline restores.
+- A room specification accepts an optional `maxBytes` ceiling. Rust
+  callers constructing a `RoomSpec` literal should add `max_bytes: None`
+  to keep the existing node-wide behaviour.
+- Private status includes queue and operation timings, headroom and
+  growth estimates. The small-node store profile is available to embedders.
 
 ## 0.9.1 - 2026-12-13
 

@@ -2285,8 +2285,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
+name = "wok-backup"
+version = "0.10.0"
+dependencies = [
+ "hex",
+ "nostr",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.20",
+ "wok-store",
+]
+
+[[package]]
 name = "wok-bench"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -2303,13 +2318,14 @@ dependencies = [
 
 [[package]]
 name = "wok-roomd"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "axum",
  "fs2",
  "futures-util",
  "getrandom 0.3.4",
  "hex",
+ "negentropy",
  "nostr",
  "rusqlite",
  "serde",
@@ -2320,12 +2336,13 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "url",
+ "wok-backup",
  "wok-store",
 ]
 
 [[package]]
 name = "wok-store"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "fs2",
  "hex",
@@ -2343,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "wok-ws"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -2362,7 +2379,7 @@ dependencies = [
 
 [[package]]
 name = "wokd"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "axum",
  "fs2",
@@ -2383,6 +2400,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "wok-backup",
  "wok-store",
  "wok-ws",
 ]

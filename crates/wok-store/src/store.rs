@@ -5,6 +5,8 @@
 //! tags here. No event crosses partitions during query or deletion.
 //! This synchronous interface is called through `spawn_blocking` by transports.
 
+mod history;
+pub use history::*;
 mod inbox;
 pub use inbox::*;
 
@@ -154,9 +156,9 @@ impl Checkpoint for SqliteCheckpoint {
 
 /// How much memory and background work one event store may use.
 ///
-/// Two profiles are provided. [`StoreOptions::server`] is the default: a
-/// keeper on a server or a desktop. [`StoreOptions::phone`] is for a phone
-/// keeper, where memory and battery matter more than burst latency.
+/// [`StoreOptions::server`] is the default for a server or desktop keeper.
+/// [`StoreOptions::phone`] favours memory and battery life and
+/// [`StoreOptions::small_node`] budgets for many stores on one host.
 ///
 /// Memory policy: heap is the scarce, non-reclaimable resource, so the page
 /// caches stay small and hot pages are kept in the operating system's page
@@ -290,6 +292,22 @@ impl StoreOptions {
             idle_truncate_after: Duration::from_secs(30),
             warm_max_bytes: 16 * 1024 * 1024,
             ..Self::server()
+        }
+    }
+
+    /// The room relay's per-database budget. A writer and two readers have
+    /// 64 KiB each. Automatic checkpoints run on the writer so that opening
+    /// another room adds neither a checkpoint thread nor a memory map.
+    pub fn small_node() -> Self {
+        Self {
+            writer_cache_kib: 64,
+            reader_cache_kib: 64,
+            checkpoint_cache_kib: 64,
+            mmap_bytes: 0,
+            reader_mmap_bytes: 0,
+            background_checkpoint: false,
+            warm: false,
+            ..Self::phone()
         }
     }
 
@@ -1805,6 +1823,39 @@ fn charge_costs() -> [(&'static str, String); 5] {
             "length(CAST(ROW.coordinate AS BLOB))+192".to_owned(),
         ),
     ]
+}
+
+/// Check the logical byte total of a consistent, current-schema SQLite
+/// snapshot against every chargeable row. This reads all tables and includes
+/// the local inbox. Use it offline on an operator's copy. It neither repairs
+/// the snapshot nor returns any event, receipt or per-table information.
+pub fn verify_snapshot_accounting(conn: &Connection) -> rusqlite::Result<bool> {
+    if inbox::validate(conn).is_err() {
+        return Ok(false);
+    }
+    let mut total = 0_i64;
+    for (table, cost) in charge_costs() {
+        let triggers: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name=?1 AND
+             name IN (?1||'_charge_insert',?1||'_charge_delete',?1||'_charge_update')",
+            [table],
+            |row| row.get(0),
+        )?;
+        if triggers != 3 {
+            return Ok(false);
+        }
+        let sql = format!("SELECT coalesce(sum({cost}),0) FROM {table} AS ROW");
+        let bytes: i64 = conn.query_row(&sql, [], |row| row.get(0))?;
+        total = total
+            .checked_add(bytes)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+    }
+    let receipts: i64 = conn.query_row(
+        "SELECT coalesce(sum(charge),0) FROM local_receipts",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(total.checked_add(receipts).and_then(|n| n.try_into().ok()) == Some(usage(conn)?))
 }
 
 /// The charge triggers that keep `usage` equal to the sum of the costs.
@@ -3413,6 +3464,7 @@ pub struct PreparedPut {
     expires: Option<u64>,
     ephemeral: bool,
     recheck: Option<Recheck>,
+    byte_ceiling: u64,
 }
 
 /// Asked, for the event it is given, whether its author is still authorised.
@@ -3482,6 +3534,7 @@ impl PreparedPut {
             expires,
             ephemeral,
             recheck: None,
+            byte_ceiling: u64::MAX,
         })
     }
 
@@ -3490,6 +3543,13 @@ impl PreparedPut {
     pub fn with_recheck(mut self, recheck: Recheck) -> Self {
         self.recheck = Some(recheck);
         self
+    }
+
+    /// Limit this write to the caller's current share of a shared quota.
+    /// The store's own ceiling still applies. Setting the share on the put
+    /// lets a room writer reserve space without excluding concurrent readers.
+    pub fn set_byte_ceiling(&mut self, bytes: u64) {
+        self.byte_ceiling = bytes;
     }
 
     /// Whether the author's authority still holds. Always true for a write
@@ -4084,7 +4144,7 @@ impl SqliteEventStore {
         // Allow deletion only when it reduces the total charge, spending the
         // payload's precharged reserve. Unknown-id requests, padded deletions
         // and tombstone floods get no unlimited exemption.
-        if used_after.saturating_add(logical_reserve) > self.max_bytes
+        if used_after.saturating_add(logical_reserve) > self.max_bytes.min(put.byte_ceiling)
             && !(kind == 5 && used_after < used_before)
         {
             return Ok(Err(EventStoreError::Full));
@@ -4644,6 +4704,9 @@ impl EventStore for SqliteEventStore {
 struct SqlCache {
     entries: std::collections::HashMap<Vec<u32>, Arc<str>>,
     bytes: usize,
+    /// A recent full page of one kind in one partition. Only a cost
+    /// estimate, never an answer or a substitute for any predicate.
+    dense_kind: Option<(Visibility, Kind, Instant)>,
 }
 
 impl SqlCache {
@@ -4708,7 +4771,17 @@ enum Drive {
     /// The driver rule, and the driving tag's values were counted and are
     /// rare ([`SqliteEventStore::drive`]): the tag index, `authors` or not.
     RareTag,
+    /// A short list of kinds with few matches. Seek each kind separately.
+    SparseKinds,
 }
+
+/// A covering seek in the time window. One kind with enough rows makes the
+/// ordinary newest-first walk attractive. Expired rows count towards this
+/// estimate only. The actual query always applies expiry and the full filter.
+const KIND_PROBE: &str = "SELECT EXISTS(SELECT 1 FROM events INDEXED BY events_kind
+    WHERE visibility=? AND kind=? AND created_at BETWEEN ? AND ?
+    ORDER BY created_at DESC,id LIMIT 1 OFFSET ?)";
+const PROBE_KINDS: usize = 8;
 
 /// The tag a tag-driven statement walks, by its place among the filter's
 /// tags: the one with the fewest values, and the first of those on a tie.
@@ -4792,18 +4865,80 @@ fn query_values(visibility: Visibility, filter: &Filter, now: u64, limit: usize)
 }
 
 impl SqliteEventStore {
-    /// Which table drives `filter`'s history query. A filter that names
-    /// `authors` and a tag is the one case the filter cannot settle: its
+    /// Which table drives `filter`'s history query. Short lists of kinds
+    /// are checked in the kind index. For an author and a tag, the
     /// driving tag's values are counted here, in the tag index, in one
-    /// statement and no further than [`RARE_TAG_ROWS`] between them. At that or fewer the tag index
-    /// drives, which reads at most those rows; past it the author's events
-    /// do, as the driver rule has it. Both shapes select the same events, so
+    /// statement and no further than [`RARE_TAG_ROWS`] between them. At that
+    /// or fewer the tag index drives, which reads at most those rows. Past
+    /// it the author's events do. All shapes select the same events, so
     /// the count only chooses what the answer costs, and a row committed
     /// between the count and the query cannot change the answer.
     ///
     /// It borrows a reader for itself, so call it outside
     /// [`Self::with_reader`]: with no reader pool that is the writer's lock.
     fn drive(&self, visibility: Visibility, filter: &Filter) -> Result<Drive, EventStoreError> {
+        if filter.authors.is_none()
+            && filter.ids.is_none()
+            && filter.generic_tags.is_empty()
+            && let Some(kinds) = &filter.kinds
+            && (2..=PROBE_KINDS).contains(&kinds.len())
+        {
+            let unbounded = filter.since.is_none() && filter.until.is_none();
+            // The index probe can cost more than the entire time walk for
+            // a dated point lookup or a short window. Keep the original
+            // plan there. A single time bound alone can span the whole
+            // store, so still probe it for multi-row reads.
+            if (!unbounded && filter.limit == Some(1))
+                || matches!((filter.since, filter.until), (Some(start), Some(end))
+                    if end.as_secs().saturating_sub(start.as_secs()) <= 60)
+            {
+                return Ok(Drive::Rule);
+            }
+            // A burst of clients opening the same busy room should not all
+            // have to count a page. Remember one positive probe briefly.
+            // Never apply the hint to a dated query.
+            if unbounded
+                && let Some((scope, kind, seen)) = self
+                    .sql_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dense_kind
+                && scope == visibility
+                && kinds.contains(&kind)
+                && seen.elapsed() < Duration::from_millis(250)
+            {
+                return Ok(Drive::Rule);
+            }
+            let since = filter.since.map_or(0, |t| t.as_secs()).min(i64::MAX as u64) as i64;
+            let until = filter
+                .until
+                .map_or(u64::MAX, |t| t.as_secs())
+                .min(i64::MAX as u64) as i64;
+            let offset = filter
+                .limit
+                .unwrap_or(MAX_QUERY_EVENTS)
+                .clamp(16, MAX_QUERY_EVENTS) as i64
+                - 1;
+            return self.with_reader(|conn| {
+                let mut probe = conn.prepare_cached(KIND_PROBE)?;
+                for kind in kinds {
+                    let dense: bool = probe.query_row(
+                        params![visibility.key(), kind.as_u16(), since, until, offset],
+                        |row| row.get(0),
+                    )?;
+                    if dense {
+                        if unbounded && offset == MAX_QUERY_EVENTS as i64 - 1 {
+                            self.sql_cache
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .dense_kind = Some((visibility, *kind, Instant::now()));
+                        }
+                        return Ok(Drive::Rule);
+                    }
+                }
+                Ok(Drive::SparseKinds)
+            });
+        }
         let named = filter.authors.as_ref().is_some_and(|a| !a.is_empty());
         if !named || filter.ids.is_some() || filter.generic_tags.is_empty() {
             return Ok(Drive::Rule);
@@ -4952,10 +5087,29 @@ fn build_query(
     drive: Drive,
     columns: QueryColumns,
 ) -> Result<Option<(String, Vec<Value>)>, EventStoreError> {
+    build_query_at(visibility, filter, now, limit, drive, columns, None)
+}
+
+fn build_query_at(
+    visibility: Visibility,
+    filter: &Filter,
+    now: u64,
+    limit: usize,
+    drive: Drive,
+    columns: QueryColumns,
+    after: Option<&HistoryCursor>,
+) -> Result<Option<(String, Vec<Value>)>, EventStoreError> {
     let mut binds = Binds(Vec::new());
     let vis = binds.add(Value::Integer(visibility.key()));
     let at = binds.add(Value::Integer(now.min(i64::MAX as u64) as i64));
     let mut conds = format!(" AND (e.expires_at IS NULL OR e.expires_at>{at})");
+    if let Some(cursor) = after {
+        let time = binds.add(Value::Integer(cursor.created_at));
+        let id = binds.add(key_blob(&cursor.id));
+        conds.push_str(&format!(
+            " AND e.created_at<={time} AND (e.created_at<{time} OR e.id>{id})"
+        ));
+    }
     if let Some(ids) = &filter.ids {
         let items = ids.iter().map(|i| key_blob(i.as_bytes())).collect();
         membership(&mut conds, &mut binds, "e.id", items);
@@ -5013,13 +5167,13 @@ fn build_query(
             .collect();
         tags.push((name, values));
     }
-    if binds.0.len() > MAX_QUERY_VALUES {
+    if binds.0.len() > MAX_QUERY_VALUES + 2 * usize::from(after.is_some()) {
         return Err(EventStoreError::Query);
     }
     let limit = binds.add(Value::Integer(limit as i64));
     const EVENT_KEYS: &str = "e.created_at AS c,e.id AS i,e.seq AS s";
     let from_tags = match drive {
-        Drive::Events => false,
+        Drive::Events | Drive::SparseKinds => false,
         Drive::Rule => filter.authors.is_none(),
         Drive::RareTag => true,
     } && filter.ids.is_none()
@@ -5037,6 +5191,23 @@ fn build_query(
             };
             conds.push_str(&probe);
             others.push_str(&probe);
+        }
+        // Short, sparse kind lists otherwise read the entire partition to
+        // learn there are too few hits. Bound each seek as well as the merge
+        // in case new writes landed after the probe. Merge keys, never JSON.
+        if drive == Drive::SparseKinds {
+            let branches: Vec<String> = kind_marks.iter().map(|kind| {
+                format!(
+                    "SELECT c,i,s FROM (SELECT {EVENT_KEYS} FROM events e INDEXED BY events_kind WHERE e.visibility={vis} AND e.kind={kind}{others} ORDER BY e.created_at DESC,e.id ASC LIMIT {limit})"
+                )
+            }).collect();
+            return Ok(Some((
+                columns.merged(format!(
+                    "{} ORDER BY c DESC,i ASC LIMIT {limit}",
+                    branches.join(" UNION ALL ")
+                )),
+                binds.0,
+            )));
         }
         // Several authors or kinds: `events_author_kind` cannot yield their
         // union in time order, so SQLite walks `events_time` instead and,
@@ -5276,6 +5447,7 @@ fn count_branch(binds: &mut Binds, vis: &str, at: &str, filter: &Filter) -> Opti
 
 #[cfg(test)]
 mod tests {
+    mod paging;
     use super::*;
     use nostr::event::{EventBuilder, FinalizeEvent, Tag};
     use nostr::key::Keys;
@@ -6916,6 +7088,131 @@ CREATE TRIGGER {table}_charge_update AFTER UPDATE ON {table} BEGIN UPDATE usage 
         statement
             .query_map(params_from_iter(values), |r| r.get::<_, String>(3))?
             .collect()
+    }
+
+    #[test]
+    fn a_recent_dense_kind_is_only_a_partition_local_cost_hint() {
+        use serde_json::json;
+        let tmp = TempDir::new().unwrap();
+        let db = store(&tmp);
+        let key = Keys::generate();
+        let scope = Visibility::Sheltered;
+        let filter: Filter = serde_json::from_value(json!({"kinds":[1460,7]})).unwrap();
+        let event = event(&key, 1460, NOW, "old match", &[]);
+        db.put(scope, &event, NOW).unwrap();
+        // A sweep or removal can make a positive estimate stale before
+        // it is used. The time walk must still return the exact answer.
+        db.sql_cache.lock().unwrap().dense_kind = Some((scope, event.kind, Instant::now()));
+        assert_eq!(db.drive(scope, &filter).unwrap(), Drive::Rule);
+        assert_eq!(
+            ids(&db, scope, filter.clone(), NOW),
+            vec![event.id.to_hex()]
+        );
+        assert_eq!(
+            db.drive(Visibility::Public, &filter).unwrap(),
+            Drive::SparseKinds
+        );
+        let dated: Filter = serde_json::from_value(json!({"kinds":[1460,7],"since":NOW})).unwrap();
+        assert_eq!(db.drive(scope, &dated).unwrap(), Drive::SparseKinds);
+        db.sql_cache.lock().unwrap().dense_kind =
+            Some((scope, event.kind, Instant::now() - Duration::from_secs(1)));
+        assert_eq!(db.drive(scope, &filter).unwrap(), Drive::SparseKinds);
+        assert_eq!(ids(&db, scope, filter, NOW), vec![event.id.to_hex()]);
+    }
+
+    #[test]
+    fn sparse_kinds_use_seeks_and_share_no_cached_sql_with_dense_kinds() {
+        use serde_json::json;
+        let tmp = TempDir::new().unwrap();
+        let mut db = store(&tmp);
+        // Exercise both SQL shapes against the same statement cache.
+        db.readers.truncate(1);
+        let key = Keys::generate();
+        let scope = Visibility::Sheltered;
+        let mut events = Vec::new();
+        for i in 0..72 {
+            let kind = match i {
+                0 | 2 => 1461,
+                1 | 3 => 1462,
+                _ if i % 5 == 0 => 7,
+                _ => 1460,
+            };
+            let tags = if i == 3 {
+                vec![tag("expiration", NOW + 1)]
+            } else {
+                Vec::new()
+            };
+            let e = event(&key, kind, NOW - 20 + i / 8, &i.to_string(), &tags);
+            db.put(scope, &e, NOW).unwrap();
+            events.push(e);
+        }
+        let rare = json!({"kinds":[1461,1462],"limit":32});
+        let common = json!({"kinds":[7,1460],"limit":32});
+        for (raw, drive) in [
+            (rare.clone(), Drive::SparseKinds),
+            (common.clone(), Drive::Rule),
+            (json!({"kinds":[1460,1461],"limit":32}), Drive::Rule),
+            (json!({"kinds":[1500,1501],"limit":32}), Drive::SparseKinds),
+            (common, Drive::Rule),
+            (rare, Drive::SparseKinds),
+            (json!({"kinds":[1461,1461,1462]}), Drive::SparseKinds),
+            (json!({"kinds":[1461,1462],"limit":3}), Drive::SparseKinds),
+            (
+                json!({"kinds":[1461,1462],"until":NOW-20,"limit":1}),
+                Drive::Rule,
+            ),
+            (
+                json!({"kinds":[7,1460],"since":NOW-19,"until":NOW,"limit":32}),
+                Drive::Rule,
+            ),
+            (
+                json!({"kinds":[1461,1462],"since":0,"until":NOW,"limit":16}),
+                Drive::SparseKinds,
+            ),
+            (
+                json!({"kinds":[1461,1462],"until":NOW,"limit":16}),
+                Drive::SparseKinds,
+            ),
+            (json!({"kinds":[7,1460],"until":NOW-19}), Drive::SparseKinds),
+            (json!({"kinds":[7,1460],"since":NOW-12}), Drive::SparseKinds),
+            (
+                json!({"kinds":[7,1460,1461],"limit":128}),
+                Drive::SparseKinds,
+            ),
+        ] {
+            let filter: Filter = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(db.drive(scope, &filter).unwrap(), drive, "{raw}");
+            for columns in [QueryColumns::Body, QueryColumns::Keys] {
+                let (sql, values) = db.query_sql(scope, &filter, NOW, columns).unwrap().unwrap();
+                let plan = db
+                    .with_reader(|conn| Ok(explain(conn, &sql, values)?))
+                    .unwrap()
+                    .join("\n");
+                if drive == Drive::SparseKinds {
+                    assert_eq!(
+                        plan.matches("events_kind (visibility=? AND kind=?").count(),
+                        filter.kinds.as_ref().unwrap().len(),
+                        "{plan}"
+                    );
+                    assert!(!plan.contains("events_time"), "{plan}");
+                } else {
+                    assert!(plan.contains("events_time"), "{plan}");
+                }
+            }
+            for now in [NOW, NOW + 1] {
+                let expected = model(&events, &filter, now);
+                assert_eq!(expected, oracle(&db, scope, &filter, now));
+                assert_eq!(ids(&db, scope, filter.clone(), now), expected);
+                let mut merged = Vec::new();
+                db.query_stored_any_each(scope, &[filter.clone(), filter.clone()], now, &mut |e| {
+                    merged.push(e.id);
+                    true
+                })
+                .unwrap();
+                assert_eq!(merged, expected);
+                assert!(ids(&db, Visibility::Public, filter.clone(), now).is_empty());
+            }
+        }
     }
 
     /// Several authors or kinds: one `events_author_kind` seek per pair,
@@ -11657,6 +11954,10 @@ PRAGMA user_version=2;")).unwrap();
             assert_eq!(statement.get_status(RePrepare) > 0, compiled_again);
         }
 
+        let cursor = HistoryCursor {
+            created_at: NOW as i64 - 1,
+            id: [17; 32],
+        };
         let mut compared = 0;
         let mut same = |sql: &str, values: &[Value]| {
             assert_eq!(
@@ -11684,6 +11985,12 @@ PRAGMA user_version=2;")).unwrap();
                         {
                             same(&sql, &values);
                         }
+                        if let Some((sql, values)) =
+                            build_query_at(scope, filter, NOW, limit, drive, columns, Some(&cursor))
+                                .unwrap()
+                        {
+                            same(&sql, &values);
+                        }
                     }
                 }
                 let pair = [filter.clone(), filters[(i + 1) % filters.len()].clone()];
@@ -11706,6 +12013,61 @@ PRAGMA user_version=2;")).unwrap();
                 Value::Integer(MAX_EXPIRE_EVENTS as i64),
             ],
         );
+        same(inbox::BACKLOG, &[Value::Integer(NOW as i64)]);
+        for sql in [inbox::ACTIVE, inbox::SEQUENTIAL] {
+            same(
+                sql,
+                &[
+                    key_blob(&[1; 32]),
+                    key_blob(&[2; 32]),
+                    Value::Blob(vec![3; 16]),
+                    Value::Integer(NOW as i64 - 3600),
+                    Value::Integer(NOW as i64),
+                ],
+            );
+        }
+        same(
+            KIND_PROBE,
+            &[0, 1460, 0, NOW as i64, 127].map(Value::Integer),
+        );
+        for raw in [
+            serde_json::json!({"kinds":[1461,1462]}),
+            serde_json::json!({"kinds":[1461,1462,1463],"since":NOW-100,"until":NOW}),
+        ] {
+            let filter: Filter = serde_json::from_value(raw).unwrap();
+            for columns in [QueryColumns::Keys, QueryColumns::Body] {
+                for after in [None, Some(&cursor)] {
+                    let (sql, values) = build_query_at(
+                        Visibility::Sheltered,
+                        &filter,
+                        NOW,
+                        MAX_QUERY_EVENTS,
+                        Drive::SparseKinds,
+                        columns,
+                        after,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    same(&sql, &values);
+                }
+            }
+        }
+
+        // Keep the addressed receipt cursor statement on a reader too.
+        db.history(
+            &keys[0].public_key(),
+            InboxPage {
+                kind: 1059,
+                since: 0,
+                until: NOW,
+                limit: 32,
+            },
+            &Filter::new().kind(Kind::from(1059u16)),
+            NOW,
+            Some(&cursor),
+            0,
+        )
+        .unwrap();
 
         // Everything the store's own connections prepared along the way,
         // with a small and a large number in every place: a limit of one and
@@ -11717,6 +12079,7 @@ PRAGMA user_version=2;")).unwrap();
         held.sort();
         held.dedup();
         assert!(held.len() > 12, "{held:?}");
+        assert!(held.iter().any(|sql| sql.contains("INDEXED BY local_page")));
         assert!(
             held.iter().any(|sql| *sql == RARE_TAG_SQL[0]),
             "a reader counted a tag's rows"

@@ -4,35 +4,74 @@
 //! stopped. See the crate documentation for both.
 //! `wokd probe --config <file>`: whether the relay accepts connections, for a
 //! container's health check.
+//! `wokd backup` takes a live snapshot and `wokd restore` verifies a recovery
+//! copy in a new directory. See BACKUP.md.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use nostr::event::EventId;
 use nostr::key::PublicKey;
 use nostr::nips::nip19::FromBech32;
+use wok_backup::Relay;
 use wokd::{Config, Target};
 
 const USAGE: &str = "usage:
   wokd --config <file>
   wokd remove --config <file> --id <event id> [--id <event id> ...]
   wokd remove --config <file> --author <npub>
+  wokd backup --config <file> --to <new directory>
+  wokd restore --from <backup> --data <new directory>
   wokd probe --config <file>";
 
 /// How long `wokd probe` waits for the relay to accept its connection.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return usage();
+    };
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
         Some("remove") => remove(&args[1..]),
+        Some("backup" | "restore") => recovery(&args),
         Some("probe") => probe(&args[1..]),
         _ => serve(&args),
+    }
+}
+
+fn recovery(args: &[String]) -> ExitCode {
+    let [op, source, from, dest, to] = args else {
+        return usage();
+    };
+    let result = match (op.as_str(), source.as_str(), dest.as_str()) {
+        ("backup", "--config", "--to") => {
+            let config = match read_config(from) {
+                Ok(config) => config,
+                Err(code) => return code,
+            };
+            wok_backup::backup(Relay::Group, &config.data_dir, Path::new(to))
+        }
+        ("restore", "--from", "--data") => {
+            wok_backup::restore(Relay::Group, Path::new(from), Path::new(to))
+        }
+        _ => return usage(),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("wokd {op}: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
 

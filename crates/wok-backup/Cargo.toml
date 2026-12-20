@@ -1,0 +1,23 @@
+[package]
+name = "wok-backup"
+description = "Local SQLite backup and offline recovery shared by the Wok daemons"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hex = { workspace = true }
+rusqlite = { workspace = true, features = ["backup"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11"
+thiserror = { workspace = true }
+wok-store = { path = "../wok-store" }
+
+[dev-dependencies]
+nostr = { workspace = true }
+tempfile = { workspace = true }

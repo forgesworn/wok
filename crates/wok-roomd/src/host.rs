@@ -38,6 +38,7 @@ use tokio::{
 use wok_store::{PutOutcome, relay::MAX_RELAY_FRAME_BYTES};
 
 mod metrics;
+mod recovery;
 const QUEUE_LIMIT: usize = 128;
 
 const USAGE: &str = "usage:
@@ -50,9 +51,8 @@ const USAGE: &str = "usage:
 /// there were, which one node's few people and their devices filled, since
 /// every room a device has open is a connection of its own.
 pub const DEFAULT_CONNECTIONS: usize = 128;
-/// The most connections covered by the four-room delivery test. Each
-/// connection rechecks its grant four times a second under the shared
-/// supervisor snapshot. Measure idle and burst load on the intended node
+/// The most connections covered by the four-room delivery test. An idle
+/// connection wakes on a grant change or deadline. Measure load on the node
 /// before raising the default.
 pub const MAX_CONNECTIONS: usize = 256;
 /// How often a connection is pinged.
@@ -226,6 +226,7 @@ struct Host {
     url: Arc<str>,
     live: Arc<Feeds>,
     changes: watch::Sender<u64>,
+    stopping: watch::Sender<bool>,
     slots: Arc<Semaphore>,
     asks: Arc<Semaphore>,
     rates: Arc<Mutex<HashMap<IpAddr, (Instant, u32)>>>,
@@ -316,6 +317,7 @@ impl Host {
             url,
             live: Arc::default(),
             changes,
+            stopping: watch::channel(false).0,
             slots: Arc::new(Semaphore::new(limits.connections)),
             asks: Arc::new(Semaphore::new(limits.asks())),
             rates: Arc::new(Mutex::new(HashMap::new())),
@@ -462,6 +464,9 @@ async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
+    if *host.stopping.borrow() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let ip = source(&headers, peer.ip());
     {
         let mut rates = host
@@ -498,6 +503,13 @@ async fn upgrade(
 }
 
 async fn authorised(host: &Host, access: &Access) -> bool {
+    // The common case only reads the in-memory membership snapshot. Never
+    // wait for an exclusive control operation on the async worker.
+    match host.relay.try_read() {
+        Ok(relay) => return relay.still_authorised(access, now()),
+        Err(std::sync::TryLockError::Poisoned(_)) => return false,
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
     let access = access.clone();
     work(
         host,
@@ -530,9 +542,80 @@ async fn still_holds(
     true
 }
 
-/// One connection: a challenge, one AUTH that picks the room and the door,
-/// then EVENT, REQ and CLOSE until the access behind it ends.
+async fn deadline(host: &Host, access: &Access) -> Result<tokio::time::Instant, RoomError> {
+    let who = access.clone();
+    work(host, move |relay| relay.access_deadline(&who, now()))
+        .await
+        .map(Into::into)
+}
+
+/// Flush a ready burst without waiting for a second frame. A failed check
+/// abandons the socket, including any frames still in the write buffer.
+async fn deliver<'a>(
+    host: &Host,
+    access: &Access,
+    socket: &mut WebSocket,
+    changed: &watch::Receiver<u64>,
+    frames: impl Iterator<Item = (&'a str, &'a str)> + Send,
+) -> bool {
+    use futures_util::SinkExt;
+    let start = Instant::now();
+    let mut seen = changed.clone();
+    let mut checked = Instant::now();
+    if !authorised(host, access).await {
+        return false;
+    }
+    let flush = async {
+        let mut bytes = 0;
+        let mut count = 0;
+        for (id, text) in frames {
+            if !still_holds(host, access, &mut seen, &mut checked).await {
+                return false;
+            }
+            let frame = event_frame(id, text);
+            bytes += frame.len();
+            count += 1;
+            if socket.feed(Message::Text(frame.into())).await.is_err() {
+                return false;
+            }
+            if bytes >= 16 * 1024 || count == LIVE_BATCH_EVENTS {
+                if !still_holds(host, access, &mut seen, &mut checked).await
+                    || socket.flush().await.is_err()
+                {
+                    return false;
+                }
+                host.metrics
+                    .delivered
+                    .fetch_add(count as u64, Ordering::Relaxed);
+                bytes = 0;
+                count = 0;
+            }
+        }
+        if count > 0 {
+            if !still_holds(host, access, &mut seen, &mut checked).await
+                || socket.flush().await.is_err()
+            {
+                return false;
+            }
+            host.metrics
+                .delivered
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+        true
+    };
+    let sent = tokio::time::timeout(Duration::from_secs(5), flush)
+        .await
+        .unwrap_or(false);
+    host.metrics.delivery.record(start);
+    sent
+}
+
+/// One connection selects its room and door once at authentication.
 async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermit) {
+    let mut stop = host.stopping.subscribe();
+    if *stop.borrow() {
+        return;
+    }
     let mut random = [0; 32];
     if getrandom::fill(&mut random).is_err() {
         return;
@@ -541,7 +624,11 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
     if !send(&mut socket, json!(["AUTH", challenge])).await {
         return;
     }
-    let auth = match tokio::time::timeout(Duration::from_secs(10), socket.recv()).await {
+    let auth = tokio::select! {
+        _=stop.changed()=>return,
+        reply=tokio::time::timeout(Duration::from_secs(10), socket.recv())=>reply,
+    };
+    let auth = match auth {
         Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<Value>(&text).ok(),
         _ => None,
     };
@@ -587,7 +674,10 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
     let feed = host.live.subscribe(access.room(), access.door());
     let mut live = feed.subscribe();
     let mut changed = host.changes.subscribe();
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let Ok(mut until) = deadline(&host, &access).await else {
+        return;
+    };
+    let mut recovery = recovery::Recovery::default();
     let mut window = Instant::now();
     let mut frames = 0u32;
     // A connection is pinged, and one that sends nothing, not even a pong,
@@ -599,24 +689,32 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
     );
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heard = Instant::now();
-    'session: loop {
+    loop {
         // In this order. An ended access is noticed before anything else.
         // What is queued live is sent before the next frame is read, so a
         // connection that publishes keeps up with the burst it adds to.
         tokio::select! {
             biased;
+            _ = stop.changed() => break,
             result = changed.changed() => {
-                if result.is_err() || !authorised(&host, &access).await {
+                if result.is_err() {
+                    break;
+                }
+                host.metrics.idle.fetch_add(1, Ordering::Relaxed);
+                let Ok(next) = deadline(&host, &access).await else {
                     let _ = send(&mut socket, json!(["NOTICE", "access removed"])).await;
                     break;
-                }
-            },
-            // The lease can run out with no frame and no new snapshot.
-            _ = tick.tick() => {
-                if !authorised(&host, &access).await {
+                };
+                until = next;
+            }
+            // Includes a lease expiring with no traffic or renewal.
+            _ = tokio::time::sleep_until(until) => {
+                host.metrics.idle.fetch_add(1, Ordering::Relaxed);
+                let Ok(next) = deadline(&host, &access).await else {
                     let _ = send(&mut socket, json!(["NOTICE", "node access ended"])).await;
                     break;
-                }
+                };
+                until = next;
             }
             _ = ping.tick() => {
                 if heard.elapsed() >= host.limits.silent_after {
@@ -633,31 +731,24 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
             }
             received = live.recv() => {
                 if received.is_ok() {
-                    host.metrics.peak_pending.fetch_max(live.len() as u64 + 1, Ordering::Relaxed);
+                    host.metrics
+                        .peak_pending
+                        .fetch_max(live.len() as u64 + 1, Ordering::Relaxed);
                 }
                 let (batch, lagged) = live_batch(received, &mut live);
-                // Matching uses scoped, parsed filters. Check before each
-                // delivery and on any change, without holding the store lock.
-                let mut checked = Instant::now();
                 if !batch.is_empty() && !subscriptions.is_empty() {
-                    if !authorised(&host, &access).await {
-                        let _ = send(&mut socket, json!(["NOTICE", "access removed"])).await;
-                        break;
-                    }
-                    for event in batch {
-                        for (id, subscription) in &subscriptions {
-                            if !subscription.matches(&access, &event) {
-                                continue;
+                    let mut frames = Vec::new();
+                    for event in &batch {
+                        for (id, sub) in &subscriptions {
+                            if sub.matches(&access, event) {
+                                frames.push((id.as_str(), event.json.as_ref()));
                             }
-                            if !still_holds(&host, &access, &mut changed, &mut checked).await {
-                                let _ = send(&mut socket, json!(["NOTICE", "access removed"])).await;
-                                break 'session;
-                            }
-                            if !send_text(&mut socket, event_frame(id, &event.json)).await {
-                                return;
-                            }
-                            host.metrics.delivered.fetch_add(1, Ordering::Relaxed);
                         }
+                    }
+                    if !frames.is_empty()
+                        && !deliver(&host, &access, &mut socket, &changed, frames.into_iter()).await
+                    {
+                        return;
                     }
                 }
                 if lagged {
@@ -676,6 +767,7 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                 if window.elapsed() >= Duration::from_secs(60) {
                     window = Instant::now();
                     frames = 0;
+                    recovery.turns = 0;
                 }
                 frames += 1;
                 if frames > 120 {
@@ -712,7 +804,8 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                         let written = if access.door() == Door::Room {
                             work(&host, move |relay| {
                                 relay.publish_member(&access, &event, now, |live| feeds.publish(live))
-                            }).await
+                            })
+                            .await
                         } else {
                             exclusive(&host, move |relay| {
                                 let (outcome, live) = relay.publish(&access, &event, now())?;
@@ -720,7 +813,8 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                                     feeds.publish(live);
                                 }
                                 Ok(outcome)
-                            }).await
+                            })
+                            .await
                         };
                         match written {
                             Ok(outcome) => {
@@ -749,6 +843,7 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                         };
                         // CLOSED must end the previous subscription too.
                         subscriptions.remove(&id);
+                        recovery.close(&id);
                         if subscriptions.len() >= 16 {
                             host.metrics.subscriptions.fetch_add(1, Ordering::Relaxed);
                             let refusal = json!(["CLOSED", id, "too many subscriptions"]);
@@ -757,21 +852,16 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                         }
                         let filters = array[2..].to_vec();
                         let who = access.clone();
-                        let mut checked = Instant::now();
-                        let history = work(&host, move |relay| relay.subscribe(&who, filters, now())).await;
+                        let started = Instant::now();
+                        let history =
+                            work(&host, move |relay| relay.subscribe(&who, filters, now())).await;
+                        host.metrics.query.record(started);
                         match history {
                             Ok((subscription, events)) => {
                                 subscriptions.insert(id.clone(), subscription);
-                                for text in &events {
-                                    if !still_holds(&host, &access, &mut changed, &mut checked).await {
-                                        let notice = json!(["NOTICE", "access removed"]);
-                                        let _ = send(&mut socket, notice).await;
-                                        break 'session;
-                                    }
-                                    if !send_text(&mut socket, event_frame(&id, text)).await {
-                                        return;
-                                    }
-                            host.metrics.delivered.fetch_add(1, Ordering::Relaxed);
+                                let frames = events.iter().map(|text| (id.as_str(), text.as_str()));
+                                if !deliver(&host, &access, &mut socket, &changed, frames).await {
+                                    return;
                                 }
                                 if !send(&mut socket, json!(["EOSE", id])).await {
                                     break;
@@ -779,16 +869,65 @@ async fn session(host: Host, mut socket: WebSocket, _permit: OwnedSemaphorePermi
                             }
                             Err(error) => {
                                 host.metrics.subscriptions.fetch_add(1, Ordering::Relaxed);
-                            let refusal = json!(["CLOSED", id, error.to_string()]);
+                                let refusal = json!(["CLOSED", id, error.to_string()]);
                                 if !send(&mut socket, refusal).await {
                                     break;
                                 }
                             }
                         }
                     }
+                    Some("PAGE" | "NEXT" | "NEG-OPEN" | "NEG-MSG" | "NEG-CLOSE") => {
+                        let Some(id) = array
+                            .get(1)
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty() && id.len() <= 64)
+                        else {
+                            break;
+                        };
+                        let started = Instant::now();
+                        let reply = match array[0].as_str() {
+                            Some("NEG-CLOSE") => {
+                                recovery.close_round(id);
+                                continue;
+                            }
+                            Some("NEG-OPEN" | "NEG-MSG") => {
+                                let result = recovery.negotiate(&host, &access, id, array).await;
+                                host.metrics.query.record(started);
+                                if !authorised(&host, &access).await {
+                                    break;
+                                }
+                                match result {
+                                    Ok(body) => json!(["NEG-MSG", id, body]),
+                                    Err(reason) => json!(["NEG-ERR", id, reason]),
+                                }
+                            }
+                            _ if subscriptions.contains_key(id) => {
+                                json!(["NOTICE", "page needs a separate id"])
+                            }
+                            _ => {
+                                let page = recovery.page(&host, &access, id, array).await;
+                                host.metrics.query.record(started);
+                                match page {
+                                    Ok((events, more)) => {
+                                        let frames = events.iter().map(|text| (id, text.as_str()));
+                                        if !deliver(&host, &access, &mut socket, &changed, frames).await
+                                        {
+                                            return;
+                                        }
+                                        json!(["END", id, more])
+                                    }
+                                    Err(error) => json!(["CLOSED", id, error.to_string()]),
+                                }
+                            }
+                        };
+                        if !send(&mut socket, reply).await {
+                            break;
+                        }
+                    }
                     Some("CLOSE") if array.len() == 2 => {
                         if let Some(id) = array[1].as_str() {
                             subscriptions.remove(id);
+                            recovery.close(id);
                         }
                     }
                     _ => {
@@ -829,12 +968,19 @@ enum Control {
 /// One control connection: a JSON request of at most 1 MiB, read to the end
 /// of the stream within five seconds, and one JSON reply.
 async fn control(mut stream: UnixStream, host: Host) {
+    let mut stop = host.stopping.subscribe();
+    if *stop.borrow() {
+        return;
+    }
     let mut bytes = Vec::new();
-    let read = tokio::time::timeout(
+    let mut input = (&mut stream).take(1024 * 1024 + 1);
+    let read = tokio::select! {
+        biased;
+        _=stop.changed()=>return,
+        result=tokio::time::timeout(
         Duration::from_secs(5),
-        (&mut stream).take(1024 * 1024 + 1).read_to_end(&mut bytes),
-    )
-    .await;
+        input.read_to_end(&mut bytes))=>result,
+    };
     let request = match read {
         Ok(Ok(n)) if n <= 1024 * 1024 => serde_json::from_slice::<Control>(&bytes).ok(),
         _ => None,
@@ -915,6 +1061,30 @@ async fn control(mut stream: UnixStream, host: Host) {
     .await;
 }
 
+/// Take one room turn at a time, so a lease renewal or a signal does
+/// not have to wait for the whole maintenance pass.
+async fn maintain(host: Host) {
+    let mut report_at = Instant::now();
+    loop {
+        let started = Instant::now();
+        let more = exclusive(&host, |relay| relay.expire_slice(now())).await;
+        host.metrics.expiry.record(started);
+        if Instant::now() >= report_at {
+            report_at = Instant::now() + Duration::from_secs(60);
+            if let Some(report) = host.refusals.report(host.limits.connections) {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "wok-roomd: {report}");
+            }
+        }
+        let pause = match more {
+            Ok(true) => Duration::from_millis(10),
+            Ok(false) => Duration::from_secs(60),
+            Err(_) => Duration::from_secs(1),
+        };
+        tokio::time::sleep(pause).await;
+    }
+}
+
 /// Serve until SIGINT or SIGTERM. While it runs it writes at most one line a
 /// minute to standard error, and only when connections were turned away or
 /// closed for going silent: counts, never a key, a room or an address.
@@ -973,11 +1143,13 @@ pub async fn run(args: Args) -> Result<(), HostError> {
             _ => return Err(HostError::Refused("control socket is already in use")),
         }
     }
+    let listener = TcpListener::bind(args.listen).await?;
     let control_listener = UnixListener::bind(&args.control)?;
     std::fs::set_permissions(&args.control, std::fs::Permissions::from_mode(0o600))?;
     let host = Host::new(core, args.url.into(), Limits::new(args.max_connections));
     let local = host.clone();
     let controls = Arc::new(Semaphore::new(8));
+    let drains = controls.clone();
     let control_task = tokio::spawn(async move {
         while let Ok((stream, _)) = control_listener.accept().await {
             let Ok(permit) = controls.clone().try_acquire_owned() else {
@@ -990,7 +1162,6 @@ pub async fn run(args: Args) -> Result<(), HostError> {
             });
         }
     });
-    let listener = TcpListener::bind(args.listen).await?;
     let router = host.router();
     let mut server = tokio::spawn(async move {
         axum::serve(
@@ -999,31 +1170,31 @@ pub async fn run(args: Args) -> Result<(), HostError> {
         )
         .await
     });
-    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    let maintenance = tokio::spawn(maintain(host.clone()));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            _ = term.recv() => break,
-            result = &mut server => {
-                result??;
-                break;
-            },
-            _ = tick.tick() => {
-                let _ = exclusive(&host, |relay| relay.expire(now())).await;
-                if let Some(report) = host.refusals.report(host.limits.connections) {
-                    // Standard error may be a pipe that has closed; the
-                    // report is never worth a panic.
-                    use std::io::Write as _;
-                    let _ = writeln!(std::io::stderr(), "wok-roomd: {report}");
-                }
-            }
-        }
-    }
+    let result = tokio::select! {
+        received = tokio::signal::ctrl_c() => received.map_err(HostError::from),
+        _ = term.recv() => Ok(()),
+        result = &mut server => result.map_err(HostError::from).and_then(|result| result.map_err(HostError::from)),
+    };
+    maintenance.abort();
+    host.stopping.send_replace(true);
     control_task.abort();
     server.abort();
-    let _ = std::fs::remove_file(args.control);
-    Ok(())
+    let _ = control_task.await;
+    // Upgraded sockets outlive the HTTP listener. Each holds its permit
+    // through the last accepted commit and its acknowledgement.
+    let _ = tokio::time::timeout(Duration::from_secs(6), async {
+        let _sessions = host
+            .slots
+            .clone()
+            .acquire_many_owned(host.limits.connections as u32)
+            .await;
+        let _controls = drains.acquire_many_owned(8).await;
+    })
+    .await;
+    std::fs::remove_file(args.control)?;
+    result
 }
 
 /// The `wok-roomd` command line: 0 once stopped by a signal, 2 for a usage
@@ -1046,7 +1217,7 @@ pub fn main() -> ExitCode {
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(2)
+        .max_blocking_threads(12)
         .enable_all()
         .build()
     {
@@ -1348,6 +1519,20 @@ mod tests {
             .unwrap();
         assert_eq!(receive(&mut client).await[2]["id"], event.id.to_hex());
         assert_eq!(receive(&mut client).await[0], "EOSE");
+        let (mut ask, allowed) = login(&f, &room, &Keys::generate(), "ask").await;
+        assert!(allowed);
+        for (request, denied) in [
+            (json!(["PAGE", "p", {}]), "CLOSED"),
+            (json!(["NEG-OPEN", "n", {}, "61"]), "NEG-ERR"),
+        ] {
+            ask.send(ClientMessage::Text(request.to_string().into()))
+                .await
+                .unwrap();
+            let answer = receive(&mut ask).await;
+            assert_eq!(answer[0], denied);
+            assert!(!answer.to_string().contains(&event.id.to_hex()));
+        }
+        drop(ask);
         let closing = vec![
             signed(
                 &inviter,

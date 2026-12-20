@@ -3282,6 +3282,29 @@ mod tests {
         // A second page can take the freed slot.
         send_frame(&mut reader, json!(["REQ", "done", {"limit": 0}])).await;
         assert_eq!(receive(&mut reader).await, json!(["EOSE", "done"]));
+        // Continuations use the same page budget, even with escaped
+        // command names. This host grants no local inbox.
+        for command in [
+            r#"["\u0050\u0041\u0047\u0045","past",{}]"#,
+            r#"["\u004e\u0045\u0058\u0054","past"]"#,
+        ] {
+            let page = door.history_pages.acquire().await.unwrap();
+            reader
+                .send(ClientMessage::Text(command.into()))
+                .await
+                .unwrap();
+            assert!(
+                timeout(Duration::from_millis(100), reader.next())
+                    .await
+                    .is_err(),
+                "escaped command bypassed page capacity"
+            );
+            assert_eq!(door.reads.available_permits(), READ_PERMITS);
+            drop(page);
+            let refusal = receive(&mut reader).await;
+            assert_eq!(refusal[0], "CLOSED");
+            assert_eq!(refusal[1], "past");
+        }
         door.shutdown();
         task.abort();
     }

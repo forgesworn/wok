@@ -6,6 +6,7 @@
 //! This is the core, with no socket of its own: [`crate::host`] puts it
 //! behind a loopback WebSocket listener and a local control socket.
 mod storage;
+mod sync;
 use nostr::{event::Event, filter::Filter};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -79,6 +80,9 @@ pub struct RoomSpec {
     /// Existing room events keep their original signed retention policy.
     #[serde(default)]
     pub existing: bool,
+    /// Optional logical share for both doors combined, in the node ceiling.
+    #[serde(default, rename = "maxBytes", skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 /// One admitted device in the supervisor's snapshot.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -313,16 +317,7 @@ impl RoomRelay {
             &path,
             self.max_bytes,
             self.min_free_bytes,
-            StoreOptions {
-                writer_cache_kib: 64,
-                reader_cache_kib: 64,
-                checkpoint_cache_kib: 64,
-                mmap_bytes: 0,
-                reader_mmap_bytes: 0,
-                background_checkpoint: false,
-                warm: false,
-                ..StoreOptions::phone()
-            },
+            StoreOptions::small_node(),
         )?)
     }
     fn closed(&self, room: &str, now: u64) -> Result<bool> {
@@ -353,6 +348,9 @@ impl RoomRelay {
         for room in rooms {
             if !key(&room.room)
                 || !key(&room.inviter)
+                || room
+                    .max_bytes
+                    .is_some_and(|cap| cap == 0 || cap > self.max_bytes)
                 || room
                     .ends
                     .is_some_and(|end| end <= now || end > now.saturating_add(HORIZON))
@@ -466,9 +464,44 @@ impl RoomRelay {
         self.check(&access, now, false)?;
         Ok(access)
     }
+    /// This verdict is entirely in memory. An absent room is always a
+    /// refusal, so a delivery never needs to read its tombstone from disk.
     pub fn still_authorised(&self, access: &Access, now: u64) -> bool {
-        self.check(access, now, false).is_ok()
+        self.rooms.contains_key(&access.room) && self.check(access, now, false).is_ok()
     }
+    /// Revalidate on every snapshot change and when the first current
+    /// deadline falls due. Convert absolute seconds at the instant sampled
+    /// to avoid granting an extra fractional second across a boundary.
+    pub(crate) fn access_deadline(&self, access: &Access, now: u64) -> Result<Instant> {
+        self.check(access, now, false)?;
+        self.deadline(access, None)
+    }
+
+    fn deadline(&self, access: &Access, expires: Option<u64>) -> Result<Instant> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let mut deadline = self.lease.ok_or(RoomError::Unavailable)?;
+        let room = self.rooms.get(&access.room).ok_or(RoomError::Removed)?;
+        let grant = if access.door == Door::Room {
+            Some(
+                self.grants
+                    .get(&(access.room.clone(), access.key.clone()))
+                    .ok_or(RoomError::Removed)?
+                    .expires,
+            )
+        } else {
+            None
+        };
+        if let Some(at) = [room.ends, grant, expires].into_iter().flatten().min() {
+            let sample = Instant::now();
+            let wall = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| RoomError::Unavailable)?;
+            let remaining = Duration::from_secs(at).saturating_sub(wall);
+            deadline = deadline.min(sample + remaining.min(Duration::from_secs(LEASE_SECONDS)));
+        }
+        Ok(deadline)
+    }
+
     pub(crate) fn lease_remaining_ms(&self) -> u64 {
         self.lease.map_or(0, |until| {
             until.saturating_duration_since(Instant::now()).as_millis() as u64
@@ -520,13 +553,12 @@ impl RoomRelay {
     ) -> Result<(PutOutcome, Live)> {
         self.check(access, now, true)?;
         let pending = self.validate(access, event, now)?;
-        let put = Self::prepare(access, event, now)?;
-        let (outcome, _order) =
-            self.stores
-                .write(&self.hash(&access.room), self.max_bytes, |db| {
-                    self.check(access, now, true)?;
-                    Self::put(db, &put)
-                })?;
+        let mut put = Self::prepare(access, event, now)?;
+        let outcome = self.write_exclusive(&access.room, 1, |db, limit| {
+            self.check(access, now, true)?;
+            put.set_byte_ceiling(limit);
+            Self::put(db, &put)
+        })?;
         // An ask that failed to commit must not open a right to answer.
         if let Some(end) = pending {
             self.asks
@@ -540,38 +572,6 @@ impl RoomRelay {
             .put_prepared_batch(std::slice::from_ref(put))
             .pop()
             .ok_or(RoomError::Unavailable)??)
-    }
-
-    /// Admitted members do not change the pending asks. Keep the room lock
-    /// through fan-out so two writers cannot reverse the order of commits.
-    pub(crate) fn publish_member(
-        &self,
-        access: &Access,
-        event: &Event,
-        clock: impl Fn() -> u64,
-        deliver: impl FnOnce(Live),
-    ) -> Result<PutOutcome> {
-        if access.door != Door::Room {
-            return Err(RoomError::Invalid);
-        }
-        let now = clock();
-        self.check(access, now, true)?;
-        self.validate(access, event, now)?;
-        let put = Self::prepare(access, event, now)?;
-        let (outcome, _order) =
-            self.stores
-                .write(&self.hash(&access.room), self.max_bytes, |db| {
-                    let at = clock();
-                    self.check(access, at, true)?;
-                    if at != now {
-                        self.validate(access, event, at)?;
-                    }
-                    Self::put(db, &put)
-                })?;
-        if outcome != PutOutcome::Duplicate {
-            deliver(Live::new(access, put));
-        }
-        Ok(outcome)
     }
 
     fn prepare(access: &Access, event: &Event, now: u64) -> Result<PreparedPut> {
@@ -615,21 +615,23 @@ impl RoomRelay {
         };
         match events {
             [event] => {
-                let put = prepare(event)?;
-                let (outcome, _order) =
-                    self.stores.write(&self.hash(room), self.max_bytes, |db| {
-                        self.live()?;
-                        Self::put(db, &put)
-                    })?;
+                let mut put = prepare(event)?;
+                let outcome = self.write_exclusive(room, 1, |db, limit| {
+                    self.live()?;
+                    put.set_byte_ceiling(limit);
+                    Self::put(db, &put)
+                })?;
                 Ok(vec![(outcome, Live::new(&access, put))])
             }
             [one, two] => {
-                let pair = [prepare(one)?, prepare(two)?];
-                let (results, _order) =
-                    self.stores.write(&self.hash(room), self.max_bytes, |db| {
-                        self.live()?;
-                        Ok(db.put_atomic_pair(&pair)?)
-                    })?;
+                let mut pair = [prepare(one)?, prepare(two)?];
+                let results = self.write_exclusive(room, 2, |db, limit| {
+                    self.live()?;
+                    for put in &mut pair {
+                        put.set_byte_ceiling(limit);
+                    }
+                    Ok(db.put_atomic_pair(&pair)?)
+                })?;
                 Ok(results
                     .into_iter()
                     .zip(pair)
@@ -778,7 +780,16 @@ impl RoomRelay {
         Ok(count)
     }
     pub fn expire(&mut self, now: u64) -> Result<()> {
-        self.stores.expire(now)?;
+        while self.expire_slice(now)? {}
+        Ok(())
+    }
+
+    /// One bounded pass in one room. The host gives up its exclusive
+    /// snapshot between passes, even if one room has a large backlog.
+    pub(crate) fn expire_slice(&mut self, now: u64) -> Result<bool> {
+        if self.stores.expire_slice(now)? {
+            return Ok(true);
+        }
         self.asks.retain(|_, end| *end > now);
         self.metadata
             .get_mut()
@@ -787,12 +798,14 @@ impl RoomRelay {
                 "DELETE FROM closed WHERE closed_at<=?",
                 [sql_time(now.saturating_sub(HORIZON))?],
             )?;
-        Ok(())
+        Ok(false)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod storage;
+
     use super::*;
     use nostr::{
         event::{EventBuilder, FinalizeEvent, Kind, Tag},
@@ -829,6 +842,7 @@ mod tests {
             inviter: inviter.public_key().to_hex(),
             ends: None,
             existing: false,
+            max_bytes: None,
         }
     }
     fn grant(room: &str, device: &Keys) -> DeviceGrant {
@@ -863,8 +877,9 @@ mod tests {
             .map(|room| auth(&relay, room, &device, "room").unwrap());
         let note = message(&device, 1460, None);
         let used = |r: &RoomRelay| r.status().unwrap()["usedBytes"].as_u64().unwrap();
-        // A held writer in room A must not stall a write or query in B.
-        let held = relay.stores.get(&relay.hash(&rooms[0])).unwrap();
+        // A held writer in A must not stall same-room history or a write in B.
+        let held = relay.stores.hold_writer(&relay.hash(&rooms[0]));
+        assert!(relay.query(&member[0], json!({}), NOW).unwrap().is_empty());
         relay
             .publish_member(&member[1], &note, || NOW, |_| {})
             .unwrap();
@@ -875,8 +890,19 @@ mod tests {
         relay.expire(NOW + 601).unwrap();
         assert_eq!(used(&relay), 0);
 
-        // Spend the last bytes from two threads. Both events fit separately.
+        // Spend the last bytes from two threads. Both room limits allow a
+        // write separately. The node can only accommodate one of them.
         relay.max_bytes = charge;
+        let specs: Vec<_> = specs
+            .into_iter()
+            .map(|mut spec| {
+                spec.max_bytes = Some(charge);
+                spec
+            })
+            .collect();
+        relay
+            .synchronise(specs.clone(), grants.clone(), NOW)
+            .unwrap();
         let ready = std::sync::Barrier::new(2);
         let write = |access: &Access| {
             ready.wait();

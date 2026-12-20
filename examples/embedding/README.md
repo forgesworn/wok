@@ -8,8 +8,8 @@ dependencies to the same Wok tag, as Bothy does.
 
 ```toml
 [dependencies]
-wok-store = { git = "https://github.com/forgesworn/wok", tag = "v0.9.1" }
-wok-ws = { git = "https://github.com/forgesworn/wok", tag = "v0.9.1" }
+wok-store = { git = "https://github.com/forgesworn/wok", tag = "v0.10.0" }
+wok-ws = { git = "https://github.com/forgesworn/wok", tag = "v0.10.0" }
 ```
 
 ## Storage only
@@ -51,3 +51,30 @@ Drive expiry on a host-owned task. Signal `Door::shutdown` while the host
 runtime is still running so upgraded sockets can close. In a long-running
 host, wait for connection tasks to release their admission guards before
 flushing pending writes off the async worker threads and dropping the relay.
+
+## Continuing history in an embedding
+
+The current checkout adds `SqliteEventStore::history_page`. Pass the
+caller-selected visibility, original filters, current time, an optional
+reference to the last returned `HistoryCursor`, and the per-event size of
+the wire envelope. Start with `None`. Stop when `HistoryPage::next` is
+`None`. Keep this state with the authorised session. A cursor contains
+ordering information only. Recheck authority before reading and before
+releasing replies. Each call uses a fresh SQLite snapshot.
+
+On a sheltered relay with an explicit `InboxPolicy`, a keeper may use the
+[PAGE and NEXT protocol](../../crates/wok-roomd/RECOVERY.md#walk-the-ordered-history)
+on the exact authenticated route with **one** filter recognised by
+`InboxPolicy::page`. Keep that policy a pure function of the route,
+identity and complete filter. Set fixed time bounds and a limit between
+1 and 128. The relay rechecks the policy on every turn and buffers the
+merged ordinary and private replies until the final authority check.
+A different keeper, a deposit-only session or another route cannot
+continue the walk. Receipts stay out of live delivery, ordinary filters,
+export, counts and reconciliation. Repeat the keeper walk to discover
+receipts that arrived ahead of the cursor.
+
+A backend implementing `LocalInbox` must implement `history` to enable this
+extension. The default refuses it. Keep the existing `page` implementation
+for legacy `REQ` clients. Neither a public connection nor a generic
+sheltered session without this policy gains a new history route.

@@ -68,7 +68,7 @@ pub struct Deposit<'a> {
     pub limits: InboxLimits,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct InboxPage {
     pub kind: u16,
     pub since: u64,
@@ -80,6 +80,19 @@ pub struct InboxPage {
 /// including other keepers, have no view of these records.
 pub trait LocalInbox: Send + Sync {
     fn deposit(&self, request: Deposit<'_>) -> Result<PutOutcome, EventStoreError>;
+    /// Read a keeper's exact page together with the ordinary sheltered rows.
+    /// Backends without an atomic merged read do not offer continuation.
+    fn history(
+        &self,
+        _recipient: &PublicKey,
+        _page: InboxPage,
+        _filter: &Filter,
+        _now: u64,
+        _after: Option<&HistoryCursor>,
+        _overhead: usize,
+    ) -> Result<HistoryPage, EventStoreError> {
+        Err(EventStoreError::Query)
+    }
     fn page(
         &self,
         recipient: &PublicKey,
@@ -92,6 +105,17 @@ fn seconds(n: u64) -> Result<i64, EventStoreError> {
     i64::try_from(n).map_err(|_| EventStoreError::Invalid)
 }
 
+// A pile of expired receipts can wait for collection. Only in that case is
+// a lookup in the primary key for every live row worth the cost. Otherwise
+// walk the table once in key order. Unary + excludes the expiry index from
+// this plan. Both timestamps in the comparison are integers.
+pub(super) const BACKLOG: &str = "SELECT EXISTS(SELECT 1 FROM local_receipts
+    INDEXED BY local_expiry WHERE expires_at<=? LIMIT 1 OFFSET 63)";
+pub(super) const ACTIVE: &str = "SELECT actor=?1,recipient=?2,grant_id=?3,received_at>?4,charge
+    FROM local_receipts INDEXED BY local_expiry WHERE expires_at>?5";
+pub(super) const SEQUENTIAL: &str = "SELECT actor=?1,recipient=?2,grant_id=?3,received_at>?4,charge
+    FROM local_receipts WHERE +expires_at>?5";
+
 fn capacity(
     tx: &Connection,
     request: &Deposit<'_>,
@@ -102,16 +126,15 @@ fn capacity(
     let cutoff = seconds(request.now.saturating_sub(limits.window))?;
     // One pass over a small, bounded table. No ciphertext is selected.
     let mut usage = [(0_u64, 0_u64); 6];
-    let mut stmt = tx.prepare(
-        "SELECT actor=?1,recipient=?2,grant_id=?3,received_at>?4,charge
-         FROM local_receipts WHERE expires_at>?5",
-    )?;
+    let now = seconds(request.now)?;
+    let backlog: bool = tx.prepare_cached(BACKLOG)?.query_row([now], |r| r.get(0))?;
+    let mut stmt = tx.prepare_cached(if backlog { ACTIVE } else { SEQUENTIAL })?;
     let mut rows = stmt.query(params![
         request.actor.as_bytes(),
         request.recipient.as_bytes(),
         request.grant_id.as_slice(),
         cutoff,
-        seconds(request.now)?
+        now
     ])?;
     while let Some(row) = rows.next()? {
         let actor: bool = row.get(0)?;
@@ -226,6 +249,25 @@ impl LocalInbox for SqliteEventStore {
         tx.commit()?;
         self.enforce_wal_ceiling(&conn);
         Ok(PutOutcome::Stored)
+    }
+
+    fn history(
+        &self,
+        recipient: &PublicKey,
+        page: InboxPage,
+        filter: &Filter,
+        now: u64,
+        after: Option<&HistoryCursor>,
+        overhead: usize,
+    ) -> Result<HistoryPage, EventStoreError> {
+        self.read_page(
+            Visibility::Sheltered,
+            std::slice::from_ref(filter),
+            now,
+            after,
+            overhead,
+            Some((recipient, page)),
+        )
     }
 
     fn page(
@@ -533,6 +575,250 @@ mod tests {
                 .unwrap(),
             [first]
         );
+    }
+
+    #[test]
+    fn local_capacity_matches_a_model_before_and_after_an_expiry_backlog() {
+        let tmp = TempDir::new().unwrap();
+        let db = SqliteEventStore::open(&tmp.path().join("inbox.sqlite"), 10_000_000).unwrap();
+        let actors = [key(), key(), key()];
+        let recipients = [key(), key()];
+        let wide = Allowance {
+            items: 1000,
+            bytes: 10_000_000,
+        };
+        let limits = InboxLimits {
+            per_window: wide,
+            per_grant: wide,
+            per_actor: wide,
+            per_recipient: wide,
+            total: wide,
+            ..LIMITS
+        };
+        let expiry = NOW + LIMITS.ttl;
+        let mut receipts = Vec::new();
+        for i in 0..96 {
+            let now = if i < 64 {
+                NOW
+            } else {
+                expiry - ((i % 5) * 900) as u64
+            };
+            let actor = actors[i % 3];
+            let recipient = recipients[i % 2];
+            let grant_id = [(i % 7) as u8; 16];
+            let event = wrap(now);
+            assert_eq!(
+                db.deposit(Deposit {
+                    now,
+                    actor: &actor,
+                    recipient: &recipient,
+                    grant_id,
+                    event: &event,
+                    limits
+                })
+                .unwrap(),
+                PutOutcome::Stored
+            );
+            receipts.push((
+                actor,
+                recipient,
+                grant_id,
+                now,
+                serde_json::to_vec(&event).unwrap().len() as u64 + 1536,
+            ));
+        }
+        let event = wrap(expiry);
+        let used = db.logical_bytes().unwrap();
+        let conn = db.lock().unwrap();
+        for now in [expiry - 1, expiry, expiry + 1, expiry + LIMITS.window] {
+            let backlog: bool = conn.query_row(BACKLOG, [now as i64], |r| r.get(0)).unwrap();
+            assert_eq!(backlog, now >= expiry);
+            for grant in [0, 5, 99] {
+                let mut request = Deposit {
+                    now,
+                    grant_id: [grant; 16],
+                    limits,
+                    ..deposit(&event, &actors[0], &recipients[0])
+                };
+                let charge = 2017;
+                // Calculate the six totals independently from the accepted
+                // inputs. In particular the actor spans grants and the same
+                // grant number for another recipient is unrelated.
+                let mut totals = [(0, 0); 6];
+                for &(actor, recipient, id, received, cost) in &receipts {
+                    if received + limits.ttl <= now {
+                        continue;
+                    }
+                    let mut add = |i: usize| {
+                        totals[i].0 += 1;
+                        totals[i].1 += cost;
+                    };
+                    add(5);
+                    let recent = received + limits.window > now;
+                    if actor == *request.actor {
+                        add(3);
+                        if recent {
+                            add(0);
+                        }
+                    }
+                    if recipient == *request.recipient {
+                        add(4);
+                        if id == request.grant_id {
+                            add(2);
+                            if recent {
+                                add(1);
+                            }
+                        }
+                    }
+                }
+                // One cap applies independently to actor and grant windows.
+                let windows = (totals[0].0.max(totals[1].0), totals[0].1.max(totals[1].1));
+                for (group, (count, bytes)) in [windows, totals[2], totals[3], totals[4], totals[5]]
+                    .into_iter()
+                    .enumerate()
+                {
+                    for cap in [
+                        Allowance {
+                            items: count,
+                            ..wide
+                        },
+                        Allowance {
+                            bytes: bytes + charge - 1,
+                            ..wide
+                        },
+                        Allowance {
+                            items: count + 1,
+                            bytes: bytes + charge,
+                        },
+                    ] {
+                        request.limits = limits;
+                        match group {
+                            0 => request.limits.per_window = cap,
+                            1 => request.limits.per_grant = cap,
+                            2 => request.limits.per_actor = cap,
+                            3 => request.limits.per_recipient = cap,
+                            _ => request.limits.total = cap,
+                        }
+                        let result = capacity(&conn, &request, charge, 10_000_000);
+                        assert!(matches!(result, Ok(()) | Err(EventStoreError::Full)));
+                        assert_eq!(
+                            result.is_ok(),
+                            count < cap.items && bytes + charge <= cap.bytes,
+                            "group={group} grant={grant} now={now}"
+                        );
+                    }
+                }
+                request.limits = limits;
+                assert!(matches!(
+                    capacity(&conn, &request, charge, used),
+                    Err(EventStoreError::Full)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn local_capacity_serialises_competing_deposits_at_the_disk_reserve() {
+        struct Space(AtomicU64);
+        impl FreeSpace for Space {
+            fn available_bytes(&self, _: &Path) -> std::io::Result<u64> {
+                Ok(self.0.load(AtomicOrdering::Relaxed))
+            }
+        }
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("inbox.sqlite");
+        let threshold = TRANSACTION_GUARD_BYTES + REPLICA_DISK_RESERVE_BYTES;
+        let available = Arc::new(Space(AtomicU64::new(threshold - 1)));
+        let open =
+            || SqliteEventStore::open_with_space(&path, 10_000_000, 0, available.clone()).unwrap();
+        let stores = [open(), open()];
+        let actor = key();
+        let recipient = key();
+        let events = [wrap(NOW), wrap(NOW)];
+        assert!(matches!(
+            stores[0].deposit(deposit(&events[0], &actor, &recipient)),
+            Err(EventStoreError::Full)
+        ));
+        assert_eq!(stores[0].logical_bytes().unwrap(), 0);
+        available.0.store(threshold, AtomicOrdering::Relaxed);
+        let barrier = std::sync::Barrier::new(2);
+        let compete = |i: usize| {
+            barrier.wait();
+            stores[i].deposit(Deposit {
+                limits: InboxLimits {
+                    total: Allowance { items: 1, ..WIDE },
+                    ..LIMITS
+                },
+                ..deposit(&events[i], &actor, &recipient)
+            })
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| compete(1));
+            let results = [compete(0), other.join().unwrap()];
+            assert!(matches!(
+                results,
+                [Ok(PutOutcome::Stored), Err(EventStoreError::Full)]
+                    | [Err(EventStoreError::Full), Ok(PutOutcome::Stored)]
+            ));
+        });
+        assert_eq!(stores[0].page(&recipient, PAGE, NOW).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn local_capacity_quarter_limit_and_logical_usage_across_restart() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("inbox.sqlite");
+        let first = wrap(NOW);
+        let second = wrap(NOW);
+        let third = wrap(NOW);
+        let charge = serde_json::to_vec(&first).unwrap().len() as u64 + 1536;
+        let db = SqliteEventStore::open(&path, 8 * charge).unwrap();
+        db.put(Visibility::Sheltered, &wrap(NOW), NOW).unwrap();
+        let ordinary = db.logical_bytes().unwrap();
+        let recipient = key();
+        let actor = key();
+        let limits = InboxLimits {
+            per_window: WIDE,
+            ..LIMITS
+        };
+        for event in [&first, &second] {
+            assert_eq!(
+                db.deposit(Deposit {
+                    limits,
+                    ..deposit(event, &actor, &recipient)
+                })
+                .unwrap(),
+                PutOutcome::Stored
+            );
+        }
+        assert!(matches!(
+            db.deposit(Deposit {
+                limits,
+                ..deposit(&third, &key(), &key())
+            }),
+            Err(EventStoreError::Full)
+        ));
+        assert_eq!(
+            db.deposit(Deposit {
+                grant_id: [9; 16],
+                ..deposit(&first, &actor, &recipient)
+            })
+            .unwrap(),
+            PutOutcome::Duplicate
+        );
+        drop(db);
+        let db = SqliteEventStore::open(&path, 8 * charge).unwrap();
+        let expiry = NOW + limits.ttl;
+        // The quarter limit counts only live receipts. Until collection,
+        // the expired ones are still charged against the logical budget.
+        db.deposit(Deposit {
+            now: expiry,
+            ..deposit(&wrap(expiry), &actor, &recipient)
+        })
+        .unwrap();
+        assert_eq!(db.logical_bytes().unwrap(), ordinary + 3 * charge);
+        assert_eq!(db.expire(expiry).unwrap(), 2);
+        assert_eq!(db.logical_bytes().unwrap(), ordinary + charge);
     }
 
     #[test]
