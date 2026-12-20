@@ -2,10 +2,10 @@
 //! with its own signed AUTH. The supervisor and clients live in this test.
 use super::*;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-type Client =
+pub(super) type Client =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn receive(client: &mut Client) -> Value {
+pub(super) async fn receive(client: &mut Client) -> Value {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let frame = client.next().await.expect("relay disconnected").unwrap();
@@ -21,14 +21,14 @@ async fn receive(client: &mut Client) -> Value {
     .expect("timed out waiting for a relay frame")
 }
 
-async fn send(client: &mut Client, value: Value) {
+pub(super) async fn send(client: &mut Client, value: Value) {
     client
         .send(Message::Text(value.to_string().into()))
         .await
         .unwrap();
 }
 
-async fn open(node: &Node, room: &str, device: &Keys, index: usize) -> Client {
+pub(super) async fn open(node: &Node, room: &str, device: &Keys, index: usize) -> Client {
     let mut request = node.url().into_client_request().unwrap();
     // Simulate a local proxy with a distinct origin for each device.
     let source = format!("10.0.{}.{}", index / 250, index % 250 + 1);
@@ -72,7 +72,7 @@ async fn publish(client: &mut Client, event: &Event) {
     assert_eq!(ok[2], true);
 }
 
-async fn sync(node: &Node, state: &Value) {
+pub(super) async fn sync(node: &Node, state: &Value) {
     assert_eq!(
         command(&node.socket(), state.clone()).await.unwrap()["ok"],
         true
@@ -402,13 +402,18 @@ async fn room_soak() {
         delivered += 1;
         if delivered % 30 == 0 || start.elapsed() >= duration {
             window.sort_unstable();
+            let status = command(&node.socket(), json!({"v":1,"op":"status"}))
+                .await
+                .unwrap();
+            let lagged = &status["result"]["metrics"]["laggedConnections"];
+            assert_eq!(lagged, 0);
             let rss = resident_kib(daemon.child.id());
             peak = peak.max(rss);
             worst_p99 = worst_p99.max(window[window.len() * 99 / 100]);
             eprintln!(
                 "{}",
                 json!({"seconds":start.elapsed().as_secs(),"delivered":delivered,
-                "rssKiB":rss,"peakKiB":peak,"initialKiB":initial,"worstWindowP99us":worst_p99,"p50us":window[window.len()/2],
+                "lagged":lagged,"maxUs":window.last(),"rssKiB":rss,"peakKiB":peak,"initialKiB":initial,"worstWindowP99us":worst_p99,"p50us":window[window.len()/2],
                 "p95us":window[window.len()*95/100],"p99us":window[window.len()*99/100]})
             );
             window.clear();
@@ -420,3 +425,187 @@ async fn room_soak() {
     daemon.signal("-TERM");
     assert!(daemon.wait().success());
 }
+
+fn message_at(device: &Keys, created_at: u64, n: usize) -> Event {
+    EventBuilder::new(Kind::from(1460u16), "")
+        .custom_created_at(Timestamp::from_secs(created_at))
+        .tags(
+            vec![
+                vec!["expiration".into(), (created_at + 600).to_string()],
+                vec!["t".into(), n.to_string()],
+            ]
+            .into_iter()
+            .map(|tag| Tag::parse(tag).unwrap()),
+        )
+        .finalize(device)
+        .unwrap()
+}
+
+async fn ordered_history(client: &mut Client, sub_id: &str, filter: Value) -> Vec<String> {
+    send(client, json!(["REQ", sub_id, filter])).await;
+    let mut ids = Vec::new();
+    loop {
+        let msg = receive(client).await;
+        assert_eq!(msg[1], sub_id, "unexpected subscription id: {msg}");
+        if msg[0] == "EOSE" {
+            return ids;
+        }
+        assert_eq!(msg[0], "EVENT", "unexpected frame: {msg}");
+        ids.push(msg[2]["id"].as_str().unwrap().to_owned());
+    }
+}
+
+async fn read_page(client: &mut Client, page_id: &str) -> (Vec<String>, bool) {
+    let mut ids = Vec::new();
+    loop {
+        let msg = receive(client).await;
+        assert_eq!(msg[1], page_id, "unexpected page id: {msg}");
+        if msg[0] == "END" {
+            return (ids, msg[2].as_bool().expect("END more flag must be bool"));
+        }
+        assert_eq!(msg[0], "EVENT", "unexpected frame: {msg}");
+        ids.push(msg[2]["id"].as_str().unwrap().to_owned());
+    }
+}
+
+async fn store_same_timestamp_burst(room: &str) -> (Node, Daemon, Keys, u64, Vec<String>) {
+    let node = Node::new();
+    let daemon = node.start().await;
+    let (inviter, writer_a, writer_b, reader_key) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let expires = now() + 3600;
+    let state = json!({
+        "v": 1,
+        "op": "sync",
+        "rooms": [{"room": room, "inviter": inviter.public_key().to_hex(), "ends": null}],
+        "grants": [
+            {
+                "room": room,
+                "device": writer_a.public_key().to_hex(),
+                "expires": expires,
+                "read": true,
+                "write": true,
+            },
+            {
+                "room": room,
+                "device": writer_b.public_key().to_hex(),
+                "expires": expires,
+                "read": true,
+                "write": true,
+            },
+            {
+                "room": room,
+                "device": reader_key.public_key().to_hex(),
+                "expires": expires,
+                "read": true,
+                "write": false,
+            },
+        ],
+    });
+    sync(&node, &state).await;
+
+    // Authenticate reader, verify empty history, then disconnect before the burst.
+    let mut reader = open(&node, room, &reader_key, 0).await;
+    assert!(history(&mut reader).await.is_empty());
+    drop(reader);
+
+    // Split 129 distinct signed kind 1460 events at one timestamp across two
+    // writers so neither connection exceeds the 120 frames/minute limit.
+    let ts = now();
+    let batch_a: Vec<Event> = (0..65).map(|n| message_at(&writer_a, ts, n)).collect();
+    let batch_b: Vec<Event> = (65..129).map(|n| message_at(&writer_b, ts, n)).collect();
+
+    let mut expected: Vec<String> = batch_a
+        .iter()
+        .chain(batch_b.iter())
+        .map(|event| event.id.to_hex())
+        .collect();
+    expected.sort_unstable();
+    expected.dedup();
+    assert_eq!(expected.len(), 129);
+
+    let mut client_a = open(&node, room, &writer_a, 1).await;
+    for event in &batch_a {
+        publish(&mut client_a, event).await;
+    }
+    drop(client_a);
+
+    // Renew the 15-second supervisor lease between writer batches.
+    sync(&node, &state).await;
+
+    let mut client_b = open(&node, room, &writer_b, 2).await;
+    for event in &batch_b {
+        publish(&mut client_b, event).await;
+    }
+    drop(client_b);
+
+    sync(&node, &state).await;
+    (node, daemon, reader_key, ts, expected)
+}
+
+#[tokio::test]
+async fn same_timestamp_burst_exceeds_history_cap_and_hits_until_hole() {
+    let room = "05".repeat(32);
+    let (node, _daemon, reader_key, ts, expected) = store_same_timestamp_burst(&room).await;
+
+    let mut reader = open(&node, &room, &reader_key, 3).await;
+
+    let first_page = ordered_history(&mut reader, "page-1", json!({"kinds": [1460]})).await;
+    assert_eq!(first_page.len(), 128);
+    assert_eq!(first_page, expected[..128]);
+    assert!(!first_page.contains(&expected[128]));
+
+    // Inclusive `until: ts` repeats the same 128 events without advancing.
+    let same_ts = ordered_history(
+        &mut reader,
+        "until-same",
+        json!({"kinds": [1460], "until": ts}),
+    )
+    .await;
+    assert_eq!(same_ts, first_page);
+    assert!(!same_ts.contains(&expected[128]));
+
+    // Stepping back one second (`until: ts - 1`) skips the 129th event completely.
+    let older = ordered_history(
+        &mut reader,
+        "until-prev",
+        json!({"kinds": [1460], "until": ts - 1}),
+    )
+    .await;
+    assert!(older.is_empty());
+}
+
+#[tokio::test]
+async fn same_timestamp_burst_recovers_completely_with_page_and_next() {
+    let room = "06".repeat(32);
+    let (node, _daemon, reader_key, _ts, expected) = store_same_timestamp_burst(&room).await;
+
+    let mut reader = open(&node, &room, &reader_key, 3).await;
+
+    send(&mut reader, json!(["PAGE", "catchup", {"kinds": [1460]}])).await;
+    let (page_1, more_1) = read_page(&mut reader, "catchup").await;
+    assert_eq!(page_1.len(), 128);
+    assert_eq!(page_1, expected[..128]);
+    assert!(more_1, "129th event remains after first 128-event page");
+
+    send(&mut reader, json!(["NEXT", "catchup"])).await;
+    let (page_2, more_2) = read_page(&mut reader, "catchup").await;
+    assert_eq!(page_2, expected[128..]);
+    assert!(!more_2, "no events remain after the final page");
+
+    let mut recovered = page_1;
+    recovered.extend(page_2);
+    assert_eq!(recovered, expected);
+}
+
+#[path = "live_backup.rs"]
+mod live_backup;
+
+#[path = "drain.rs"]
+mod drain;
+#[path = "recovery.rs"]
+mod recovery;
