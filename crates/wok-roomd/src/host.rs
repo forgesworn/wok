@@ -503,6 +503,13 @@ async fn upgrade(
 }
 
 async fn authorised(host: &Host, access: &Access) -> bool {
+    // The common case only reads the in-memory membership snapshot. Never
+    // wait for an exclusive control operation on the async worker.
+    match host.relay.try_read() {
+        Ok(relay) => return relay.still_authorised(access, now()),
+        Err(std::sync::TryLockError::Poisoned(_)) => return false,
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
     let access = access.clone();
     work(
         host,

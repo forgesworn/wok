@@ -464,8 +464,10 @@ impl RoomRelay {
         self.check(&access, now, false)?;
         Ok(access)
     }
+    /// This verdict is entirely in memory. An absent room is always a
+    /// refusal, so a delivery never needs to read its tombstone from disk.
     pub fn still_authorised(&self, access: &Access, now: u64) -> bool {
-        self.check(access, now, false).is_ok()
+        self.rooms.contains_key(&access.room) && self.check(access, now, false).is_ok()
     }
     /// Revalidate on every snapshot change and when the first current
     /// deadline falls due. Convert absolute seconds at the instant sampled
