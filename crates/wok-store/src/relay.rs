@@ -11,6 +11,7 @@
 //! come in through [`KeeperAccess`], [`GuestAuthority`] and
 //! [`AuthorityEvents`].
 
+mod pages;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -48,7 +49,7 @@ const MAX_FRAMES_PER_MINUTE: u32 = 120;
 // of independent conversations and reject a result that may have been
 // truncated by the store; a false "in sync" answer is worse than asking a
 // client to narrow its time window.
-const MAX_NEGENTROPY_SUBSCRIPTIONS: usize = 4;
+pub const MAX_NEGENTROPY_SUBSCRIPTIONS: usize = 4;
 /// The reply to a filter the store refuses for its size: more values across
 /// its lists than one statement binds.
 const TOO_LARGE: &str = "restricted: filter too large; split it";
@@ -60,7 +61,7 @@ pub const MAX_REQ_REPLY_BYTES: usize = 2 * 1024 * 1024;
 /// Deliberate public formats only: what the compatibility door accepts from
 /// the keeper, and what a replica pull accepts into the public partition.
 pub const PUBLIC_KINDS: [u16; 9] = [0, 1, 3, 5, 6, 7, 10002, 10050, 10063];
-const MAX_NEGENTROPY_ROUNDS_PER_MINUTE: u32 = 16;
+pub const MAX_NEGENTROPY_ROUNDS_PER_MINUTE: u32 = 16;
 
 /// Queried on each operation and live delivery, so authentication cannot
 /// retain authority after a key stops being a keeper.
@@ -557,6 +558,7 @@ impl EventRelay {
             authority: self.authority_changes(),
             write_authority: None,
             subscriptions: BTreeMap::new(),
+            page: None,
             negentropy: BTreeMap::new(),
             window: now,
             frames: 0,
@@ -1080,6 +1082,7 @@ pub struct RelaySession {
     /// [`WriteAuthority`]. Rebuilt after every AUTH.
     write_authority: Option<Arc<WriteAuthority>>,
     subscriptions: BTreeMap<String, Vec<Filter>>,
+    page: Option<pages::Pending>,
     negentropy: BTreeMap<String, NegentropySubscription>,
     window: u64,
     frames: u32,
@@ -1364,26 +1367,31 @@ impl PreparedFrame {
         self.event.is_some()
     }
 
-    /// Whether the frame starts with a REQ verb. JSON escape sequences in
+    /// Whether the frame requests history (REQ, PAGE or NEXT). JSON escape sequences in
     /// that verb take the same read path and budgets as the literal form.
     pub fn is_req_frame(&self) -> bool {
         if self.event.is_some() {
             return false;
         }
         let head = frame_head(&self.text);
-        if head.starts_with("\"REQ\"") {
+        if ["\"REQ\"", "\"PAGE\"", "\"NEXT\""]
+            .iter()
+            .any(|v| head.starts_with(v))
+        {
             return true;
         }
         let Some(rest) = head.strip_prefix('"') else {
             return false;
         };
-        // Three Unicode escapes occupy at most 18 characters. A quote in
+        // Four Unicode escapes occupy at most 24 characters. A quote in
         // the decoded verb would rule out REQ even if it was escaped.
-        let Some(end) = rest.bytes().take(19).position(|b| b == b'"') else {
+        let Some(end) = rest.bytes().take(25).position(|b| b == b'"') else {
             return false;
         };
         let verb = &head[..end + 2];
-        verb.contains('\\') && serde_json::from_str::<String>(verb).is_ok_and(|v| v == "REQ")
+        verb.contains('\\')
+            && serde_json::from_str::<String>(verb)
+                .is_ok_and(|v| matches!(v.as_str(), "REQ" | "PAGE" | "NEXT"))
     }
 
     /// Whether the frame parsed as an EVENT whose signature failed.
@@ -1540,6 +1548,7 @@ impl RelaySession {
             return Err(vec![notice("invalid: subscription id")]);
         };
         // A rejected replacement must not leave the old subscription active.
+        self.discard_page(id);
         self.subscriptions.remove(id);
         let Some(access) = self.request_access(now) else {
             return Err(vec![closed(id, self.refusal())]);
@@ -1858,6 +1867,7 @@ impl RelaySession {
             .keys()
             .map(|id| closed(id, reason))
             .collect();
+        self.page = None;
         self.subscriptions.clear();
         replies
     }
@@ -2008,6 +2018,7 @@ impl RelaySession {
     /// `["CLOSE", id]`: forget the subscription, with no reply.
     fn close(&mut self, id: &Value) -> Vec<String> {
         if let Some(id) = id.as_str() {
+            self.discard_page(id);
             self.subscriptions.remove(id);
         }
         vec![]
@@ -2044,7 +2055,11 @@ impl RelaySession {
             return Handled::Replies(vec![notice("invalid: expected a message array")]);
         };
         let replies = match parts.first().and_then(Value::as_str) {
-            Some("AUTH") if parts.len() == 2 => self.authenticate(&parts[1], now),
+            Some("AUTH") if parts.len() == 2 => {
+                self.page = None;
+                self.authenticate(&parts[1], now)
+            }
+            Some("PAGE" | "NEXT") => self.inbox_turn(parts, now),
             Some("EVENT") if parts.len() == 2 => return self.publish(&parts[1], now),
             Some("REQ")
                 if parts.len() == 3 && sink.is_some() && self.inbox_page(parts).is_none() =>
@@ -2058,6 +2073,7 @@ impl RelaySession {
                     Some(id) => {
                         // As for any refused REQ, an old subscription of that id ends.
                         if verb == "REQ" {
+                            self.discard_page(id);
                             self.subscriptions.remove(id);
                         }
                         vec![closed(id, "invalid: at least one filter is required")]
@@ -2795,6 +2811,7 @@ impl RelaySession {
                     )
                 })
                 .collect();
+            self.page = None;
             self.subscriptions.clear();
             return replies;
         }
@@ -2804,6 +2821,7 @@ impl RelaySession {
                 .keys()
                 .map(|id| closed(id, self.refusal()))
                 .collect();
+            self.page = None;
             self.subscriptions.clear();
             return replies;
         }
@@ -3196,7 +3214,10 @@ mod tests {
         }
         impl InboxPolicy for Pages {
             fn access(&self, _: &Url, _: &PublicKey, _: u64) -> Option<InboxAccess> {
-                None
+                Some(InboxAccess {
+                    digest: [2; 32],
+                    expires_at: NOW + 60,
+                })
             }
             fn deposit(
                 &self,
@@ -3257,7 +3278,8 @@ mod tests {
             },
         })
         .unwrap();
-        let relay = Arc::new(EventRelay::new(db, access).with_authority_events(Arc::new(Pages)));
+        let relay =
+            Arc::new(EventRelay::new(db, access.clone()).with_authority_events(Arc::new(Pages)));
         let mut keeper = session(&relay, Visibility::Sheltered);
         auth(&mut keeper, &owner);
         let req = json!(["REQ", "page", {"kinds":[1059],"#p":[recipient.to_hex()],"limit":2}]);
@@ -3279,8 +3301,40 @@ mod tests {
                 json!(["EOSE", "page"])
             ]
         );
+        let paged = json!(["PAGE", "pull", req[2]]);
+        assert_eq!(
+            send(&mut keeper, paged.clone()),
+            vec![
+                json!(["EVENT", "pull", latest]),
+                json!(["EVENT", "pull", local]),
+                json!(["END", "pull", true])
+            ]
+        );
+        assert_eq!(
+            send(&mut keeper, json!(["NEXT", "pull"])),
+            vec![
+                json!(["EVENT", "pull", oldest]),
+                json!(["END", "pull", false])
+            ]
+        );
+        assert_eq!(send(&mut keeper, json!(["NEXT", "pull"]))[0][0], "CLOSED");
         let mut other = session(&relay, Visibility::Sheltered);
         auth(&mut other, &second);
+        assert_eq!(send(&mut other, paged.clone())[0][0], "CLOSED");
+        let mut deposit_only = session(&relay, Visibility::Sheltered);
+        auth(&mut deposit_only, &Keys::generate());
+        assert!(deposit_only.depositor.is_some());
+        assert_eq!(send(&mut deposit_only, paged.clone())[0][0], "CLOSED");
+        assert_eq!(
+            send(&mut deposit_only, json!(["NEXT", "pull"]))[0][0],
+            "CLOSED"
+        );
+        assert_eq!(send(&mut keeper, paged.clone()).last().unwrap()[2], true);
+        assert!(send(&mut keeper, json!(["CLOSE", "pull"])).is_empty());
+        assert_eq!(send(&mut keeper, json!(["NEXT", "pull"]))[0][0], "CLOSED");
+        assert_eq!(send(&mut keeper, paged).last().unwrap()[2], true);
+        access.0.write().unwrap().remove(&recipient);
+        assert_eq!(send(&mut keeper, json!(["NEXT", "pull"]))[0][0], "CLOSED");
         let (streamed, trailing) = stream(&mut other, req);
         assert_eq!(streamed.len(), 2);
         assert_eq!(
