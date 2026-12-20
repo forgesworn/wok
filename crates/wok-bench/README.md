@@ -127,10 +127,17 @@ all the samples. One-minute load ranged from 5.68 to 13.20.
 
 The server tail worsened in this run. Its common-query p99 ranged from
 98 to 671 µs before and 150 to 1,108 µs after. Involuntary context switches
-also varied widely on this shared host. A quieter repeat is needed before
-making any guarantee about tail latency. In the shorter all-case run,
+also varied widely on this shared host. In the shorter all-case run,
 the room mixed median rose by 5.9% and its pooled p99 rose from 264 to
 462 µs. The two runs disagree on the direction of that change.
+
+We repeated the longer test with our builds stopped, again with 100,000
+samples per case and build. One-minute load ranged from 8.18 to 11.46.
+Server common and mixed medians rose 2.1% and 0.6%. Their pooled p99
+moved from 236 to 241 µs and from 273 to 283 µs. The corresponding room
+medians fell 2.6% and 2.3%, with pooled p99 moving from 364 to 288 µs
+and from 453 to 374 µs. The variation between runs precludes a consistent
+tail latency claim on this machine.
 
 ### Why these costs change
 
@@ -141,9 +148,10 @@ This avoids the probe for short reads. An unusually dense second or a
 single-item search over a long period can still require a long scan.
 When one kind looks dense, SQLite walks in time order until it fills
 the page. The store remembers one positive estimate for 250 ms, scoped
-to the partition and kind, for queries with no time bounds. Sparse queries seek each kind separately,
-merge their ordered keys and apply one global limit before fetching the
-bodies. Every strategy still enforces all predicates and expiration.
+to the partition and kind, for queries with no time bounds. Sparse
+queries seek each kind separately, merge their ordered keys and apply
+one global limit before fetching the bodies. Every strategy still
+enforces all predicates and expiration.
 
 For an inbox deposit, capacity accounting checks at most 64 expired
 entries before choosing a scan. It walks the receipt table in primary

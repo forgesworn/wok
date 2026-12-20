@@ -299,9 +299,21 @@ acknowledgements and expected deliveries arrive. It excludes setup.
 
 Separate 128- and 256-connection runs verify event ids and delivery order.
 The reconnect test drops a WebSocket, changes its simulated proxy address,
-checks missed history and tries again after withdrawal. The recovery test
-copies a stopped data directory, including its salt and tombstones, starts
-a fresh relay and checks that access still requires a new supervisor lease.
+checks missed history and tries again after withdrawal. The recovery tests
+exercise a stopped copy and the live backup command. Both retain the salt
+and tombstones and require a new supervisor lease after restoration. The
+upgrade test writes through the previous daemon, opens the store with the
+candidate, checks that the old daemon refuses the newer schema and then
+reopens it with the candidate.
+
+Run the two extra socket tests separately. One fills all 128 default slots.
+The other stops reading a socket with 16 subscriptions and checks that the
+write timeout frees its slot while another reader keeps up.
+
+```sh
+ulimit -n 10240
+cargo test --release --locked -p wok-roomd --lib -- --ignored --test-threads=1 --nocapture
+```
 
 For a separate comparison of competing publishers and a quiet neighbour,
 set `WOK_BASE_ROOMD` to the absolute path of an earlier comparable build

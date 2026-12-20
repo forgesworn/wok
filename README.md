@@ -65,6 +65,11 @@ door takes sealed requests for a room's inviter from keys that have not been
 admitted. It runs on Unix-like systems only; see
 [`crates/wok-roomd/README.md`](crates/wok-roomd/README.md).
 
+A reconnecting room reader can [page past timestamp ties and reconcile
+offline events](crates/wok-roomd/RECOVERY.md). Operators can [take a live
+backup and verify an offline restore](BACKUP.md) for either daemon.
+The shared `wok-backup` crate is used only by the programs.
+
 ## Embed Wok in a Rust application
 
 The [embedding examples](examples/embedding/README.md) show how to use the
@@ -94,7 +99,10 @@ behaviour.
 
 The unpublished `wok-bench` tool times storage, in-process sessions and
 WebSocket relays. Use `--profile phone` in its local scenarios to exercise
-the mobile store settings.
+the mobile store settings. The [capacity benchmark](crates/wok-bench/README.md)
+compares sparse and frequent kinds, inbox accounting and memory profiles.
+See the [compiler evaluation](crates/wok-bench/COMPILER.md) for the build
+trade-offs.
 
 For a relay comparison, seed both stores with the signed corpus from
 `wok-bench relay export`. Run `wok-bench relay query --input corpus.jsonl
