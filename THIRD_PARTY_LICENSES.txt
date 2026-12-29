@@ -15065,8 +15065,11 @@ nostr
 SPDX: MIT
 
 
---- MIT (standard text; the crate ships no licence file) ---
-Copyright (c) Yuki Kishimoto <yukikishimoto@protonmail.com>, Nostr Dev Kit Developers
+--- LICENSE ---
+MIT License
+
+Copyright (c) 2022-2023 Yuki Kishimoto
+Copyright (c) 2023-present Nostr Dev Kit Developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
