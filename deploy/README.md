@@ -18,7 +18,9 @@ NIP-42 authentication as a keeper or a guest with a current grant.
    groups on one host distinct `COMPOSE_PROJECT_NAME` values and listeners
    so each group has its own volume.
 4. Run `docker compose config --quiet` and `docker compose up -d` from this
-   directory. Check `docker compose logs` if a service fails to start.
+   directory. `docker compose ps` shows `wokd` as `healthy` once it accepts
+   connections; the check needs version 0.8.4 or later. Check
+   `docker compose logs` if a service fails to start.
 
 With relay information enabled, use the exact public HTTPS address and
 verify that it serves a NIP-11 document with `auth_required` set to `true`.

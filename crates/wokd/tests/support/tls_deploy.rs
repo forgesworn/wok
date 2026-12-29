@@ -62,6 +62,7 @@ impl Stack {
         let ca = certificates(dir);
         let mut roots = RootCertStore::empty();
         roots.add(ca).unwrap();
+        #[allow(deprecated, reason = "a loopback test needs no post-quantum keys")]
         let client =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()
@@ -264,4 +265,20 @@ async fn packaged_relay_behind_tls() {
         matches!(&blocked, Error::Http(reply) if reply.status().as_u16() == 429),
         "{blocked}"
     );
+
+    timeout(Duration::from_secs(60), async {
+        loop {
+            let health = Command::new("docker")
+                .args(["inspect", "--format", "{{.State.Health.Status}}", relay])
+                .output()
+                .unwrap();
+            let health = checked(health, "read the relay's health").stdout;
+            if health.trim_ascii() == b"healthy" {
+                break;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the relay passes its health check");
 }

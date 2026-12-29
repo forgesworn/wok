@@ -13,6 +13,9 @@ services:
         bind:
           create_host_path: false
       - wok-data:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/wokd", "probe", "--config", "/etc/wokd/wokd.toml"]
+      start_period: 1m
     networks: [backend]
 
   proxy:
