@@ -292,6 +292,16 @@ impl AuthorityChanges {
     }
 }
 
+/// How much of the store a key may fill ([`EventRelay::with_storage_limits`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageLimits {
+    /// The most any one keeper's key, or key a guest signs with, may be
+    /// charged for.
+    pub author_bytes: u64,
+    /// The room kept for the events keepers sign and send themselves.
+    pub held_back_bytes: u64,
+}
+
 pub struct EventRelay {
     store: Arc<dyn EventStore>,
     access: Arc<dyn KeeperAccess>,
@@ -311,6 +321,8 @@ pub struct EventRelay {
     writer: Arc<EventWriter>,
     /// Frames a session may send in a rolling minute.
     frame_limit: u32,
+    /// See [`Self::with_storage_limits`].
+    storage_limits: Option<StorageLimits>,
     /// See [`Self::with_final_access_refusal`].
     final_access_refusal: bool,
     /// See [`Self::with_final_url_refusal`].
@@ -385,6 +397,7 @@ impl EventRelay {
             live,
             writer,
             frame_limit: MAX_FRAMES_PER_MINUTE,
+            storage_limits: None,
             final_access_refusal: false,
             final_url_refusal: false,
             clock: Arc::new(wall_clock),
@@ -424,6 +437,27 @@ impl EventRelay {
     /// client that pipelines bursts of events needs more; so do the benches.
     pub fn with_frame_limit(mut self, frames_per_minute: u32) -> Self {
         self.frame_limit = frames_per_minute;
+        self
+    }
+
+    /// Limit how much of the store a key may fill. Nothing is limited by
+    /// default.
+    ///
+    /// Events are counted by the key that signed them, since the store does
+    /// not record who sent one. An event signed by a keeper, or sent by a
+    /// guest, is refused if it would leave its author charged for more than
+    /// [`StorageLimits::author_bytes`]. An event that is not signed by the
+    /// very keeper who sends it (a guest's, a gift wrap's, a copy of someone
+    /// else's) must also leave [`StorageLimits::held_back_bytes`] of the store
+    /// unused. A keeper can therefore still fill what is not held back, under
+    /// other keys, but not the room every keeper's own events are left.
+    ///
+    /// The store enforces both ([`PreparedPut::set_author_ceiling`] and
+    /// [`PreparedPut::set_held_back`]), so they need one that takes prepared
+    /// events itself, as [`crate::SqliteEventStore`] does. Copies admitted
+    /// from another relay are counted but not refused.
+    pub fn with_storage_limits(mut self, limits: StorageLimits) -> Self {
+        self.storage_limits = Some(limits);
         self
     }
 
@@ -1260,6 +1294,12 @@ fn write_replies(id: &str, result: PutResult) -> Vec<String> {
                 EventStoreError::Expired => "invalid: expired event",
                 EventStoreError::Retired => "blocked: deleted or superseded event",
                 EventStoreError::Full => "restricted: event store full; existing events retained",
+                EventStoreError::AuthorFull => {
+                    "restricted: this key's storage limit is reached; existing events retained"
+                }
+                EventStoreError::HeldBack => {
+                    "restricted: the storage for guests and other keys is full; existing events retained"
+                }
                 EventStoreError::Unauthorised => {
                     "restricted: this identity is no longer authorised to write"
                 }
@@ -2222,10 +2262,10 @@ impl RelaySession {
         // write commits, so this can only be older than what they see, and a
         // write whose stamp is still current was judged on current authority.
         let stamp = self.authority.stamp();
-        let mut valid_until = u64::MAX;
-        match self.authorise_publish(&event, id, signature, now, &mut valid_until) {
+        let mut guest_until = None;
+        match self.authorise_publish(&event, id, signature, now, &mut guest_until) {
             Some(replies) => Handled::Replies(replies),
-            None => self.queue_publish(event, id, signature, now, (stamp, valid_until)),
+            None => self.queue_publish(event, id, signature, now, (stamp, guest_until)),
         }
     }
 
@@ -2254,7 +2294,7 @@ impl RelaySession {
         id: &str,
         signature: SignatureCheck,
         now: u64,
-        (stamp, valid_until): ([u64; 3], u64),
+        (stamp, guest_until): ([u64; 3], Option<u64>),
     ) -> Handled {
         let put = match signature {
             SignatureCheck::Verified => PreparedPut::verified(self.visibility, event, now, false),
@@ -2275,7 +2315,9 @@ impl RelaySession {
                 );
                 Handled::Replies(vec![ok(id, true, "")])
             }
-            Ok(put) => {
+            Ok(mut put) => {
+                self.limit_storage(&mut put, guest_until.is_some());
+                let valid_until = guest_until.unwrap_or(u64::MAX);
                 let recheck = self.write_authority().recheck(stamp, valid_until, now);
                 Handled::Write(Box::new(PendingWrite {
                     id: id.to_owned(),
@@ -2287,16 +2329,33 @@ impl RelaySession {
         }
     }
 
+    /// Set the limits `put` is stored under, if the relay has any
+    /// ([`EventRelay::with_storage_limits`]).
+    fn limit_storage(&self, put: &mut PreparedPut, guest: bool) {
+        let Some(limits) = self.relay.storage_limits else {
+            return;
+        };
+        let author = put.event().pubkey;
+        let keeper = self.relay.access.owns(&author);
+        if keeper || guest {
+            put.set_author_ceiling(limits.author_bytes);
+        }
+        if guest || !keeper || !self.authenticated.contains(&author) {
+            put.set_held_back(limits.held_back_bytes);
+        }
+    }
+
     /// The checks before the write: `Some(replies)` is a refusal (or a handled
-    /// grant), `None` lets the event through to the store, with `valid_until`
-    /// lowered to the earliest expiry of the grants that admitted it.
+    /// grant), `None` lets the event through to the store. For a guest's event
+    /// `guest_until` is then the earliest expiry of the grants that admitted
+    /// it; for a keeper's it is left `None`.
     fn authorise_publish(
         &mut self,
         event: &Event,
         id: &str,
         signature: SignatureCheck,
         now: u64,
-        valid_until: &mut u64,
+        guest_until: &mut Option<u64>,
     ) -> Option<Vec<String>> {
         if let Some((device, access)) = self.depositor {
             let reply = match (self.inbox(), self.relay.store.local_inbox()) {
@@ -2369,7 +2428,7 @@ impl RelaySession {
         }
         if let Some(scopes) = guest_scopes {
             match event_room(event).and_then(|room| guest_valid_until(event, room, &scopes)) {
-                Some(until) => *valid_until = until,
+                Some(until) => *guest_until = Some(until),
                 None => {
                     return Some(vec![ok(
                         id,
@@ -5580,6 +5639,118 @@ mod tests {
             }
             self.seen.lock().unwrap().push(request.event.id.to_hex());
             Some(Ok(()))
+        }
+    }
+
+    const KEY_FULL: &str =
+        "restricted: this key's storage limit is reached; existing events retained";
+    const SHARED_FULL: &str =
+        "restricted: the storage for guests and other keys is full; existing events retained";
+
+    /// `relay` again, where one key may fill 250,000 of the store's ten
+    /// million bytes, and all but 400,000 are held back for what keepers sign
+    /// and send themselves.
+    fn limited(relay: Arc<EventRelay>) -> Arc<EventRelay> {
+        let relay = Arc::into_inner(relay).expect("no session is open yet");
+        Arc::new(relay.with_storage_limits(StorageLimits {
+            author_bytes: 250_000,
+            held_back_bytes: 9_600_000,
+        }))
+    }
+
+    /// The reason `event` is refused, or nothing when it is stored.
+    fn refusal_of(session: &mut RelaySession, event: &Event) -> String {
+        let replies = send(session, json!(["EVENT", event]));
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        let reason = replies[0][3].as_str().unwrap().to_owned();
+        assert_eq!(replies[0][2], reason.is_empty(), "{replies:?}");
+        reason
+    }
+
+    fn large(key: &Keys, kind: u16, at: u64, tags: &[Vec<String>]) -> Event {
+        event(key, kind, at, &"x".repeat(100_000), tags)
+    }
+
+    #[test]
+    fn a_keeper_is_limited_by_what_they_signed_whoever_sends_it() {
+        let (_tmp, relay, access, keeper) = setup();
+        let relay = limited(relay);
+        let other = Keys::generate();
+        access.0.write().unwrap().insert(other.public_key());
+        let mut own = session(&relay, Visibility::Sheltered);
+        auth(&mut own, &keeper);
+        let mut others = session(&relay, Visibility::Sheltered);
+        auth(&mut others, &other);
+
+        assert_eq!(refusal_of(&mut own, &large(&keeper, 1, NOW - 9, &[])), "");
+        assert_eq!(
+            refusal_of(&mut others, &large(&keeper, 1, NOW - 8, &[])),
+            "",
+            "a copy takes up its author's room"
+        );
+        let third = large(&keeper, 1, NOW - 7, &[]);
+        assert_eq!(refusal_of(&mut own, &third), KEY_FULL);
+        assert_eq!(refusal_of(&mut others, &third), KEY_FULL);
+
+        // None of that was charged to the keeper who sent the copy, and the
+        // room held back is theirs to use.
+        for at in [NOW - 6, NOW - 5] {
+            assert_eq!(refusal_of(&mut others, &large(&other, 1, at, &[])), "");
+        }
+        // Their author has room for this one, but only the author may use
+        // what is held back.
+        let note = event(&keeper, 1, NOW, "short", &[]);
+        assert_eq!(refusal_of(&mut others, &note), SHARED_FULL);
+        assert_eq!(refusal_of(&mut own, &note), "");
+    }
+
+    #[test]
+    fn a_guest_is_limited_by_device_and_never_uses_what_is_held_back() {
+        let mut g = guest_fixture();
+        g.relay = limited(g.relay);
+        let room = in_room(&g);
+        let mut guest = session(&g.relay, Visibility::Sheltered);
+        auth(&mut guest, &g.guest);
+        let mut keeper = session(&g.relay, Visibility::Sheltered);
+        auth(&mut keeper, &g.keeper);
+
+        for at in [NOW - 9, NOW - 8] {
+            let sent = large(&g.device, 1460, at, &room);
+            assert_eq!(refusal_of(&mut guest, &sent), "");
+        }
+        let third = large(&g.device, 1460, NOW - 7, &room);
+        assert_eq!(refusal_of(&mut guest, &third), KEY_FULL);
+
+        for at in [NOW - 6, NOW - 5] {
+            assert_eq!(refusal_of(&mut keeper, &large(&g.keeper, 1, at, &[])), "");
+        }
+        let message = event(&g.device, 1460, NOW, "short", &room);
+        assert_eq!(refusal_of(&mut guest, &message), SHARED_FULL);
+        let note = event(&g.keeper, 1, NOW, "short", &[]);
+        assert_eq!(refusal_of(&mut keeper, &note), "");
+    }
+
+    #[test]
+    fn other_keys_share_one_limit_and_by_default_there_is_none() {
+        let (limits, none) = (setup(), setup());
+        for (relay, keeper, fourth) in [
+            (limited(limits.1), limits.3, SHARED_FULL),
+            (none.1, none.3, ""),
+        ] {
+            let mut sender = session(&relay, Visibility::Sheltered);
+            auth(&mut sender, &keeper);
+            let outside = Keys::generate();
+            for at in [NOW - 9, NOW - 8, NOW - 7] {
+                let wrap = large(&outside, 1059, at, &[]);
+                assert_eq!(refusal_of(&mut sender, &wrap), "");
+            }
+            let wrap = large(&outside, 1059, NOW - 6, &[]);
+            assert_eq!(refusal_of(&mut sender, &wrap), fourth);
+            assert_eq!(
+                refusal_of(&mut sender, &large(&keeper, 1, NOW, &[])),
+                "",
+                "a keeper's own event is still taken"
+            );
         }
     }
 

@@ -5,6 +5,7 @@
 //! tags here. No event crosses partitions during query or deletion.
 //! This synchronous interface is called through `spawn_blocking` by transports.
 
+mod authors;
 mod history;
 pub use history::*;
 mod inbox;
@@ -27,6 +28,8 @@ use rusqlite::{
     Connection, OptionalExtension, TransactionBehavior, params, params_from_iter, types::Value,
 };
 use thiserror::Error;
+
+use authors::{AuthorTotals, Freed, Pass};
 
 /// Intake and query bounds, independent of the on-disk logical byte ceiling.
 pub const MAX_EVENT_BYTES: usize = 256 * 1024;
@@ -431,19 +434,33 @@ impl Drop for ProbeGuard {
 struct WriterGuard<'a> {
     // Field order: the probe is released before the lock is.
     _probe: ProbeGuard,
-    conn: MutexGuard<'a, Connection>,
+    writer: MutexGuard<'a, Writer>,
+}
+
+/// What the writer's lock covers: its connection, and the author totals,
+/// which change only with what that connection commits.
+struct Writer {
+    conn: Connection,
+    totals: AuthorTotals,
+}
+
+impl WriterGuard<'_> {
+    /// The connection together with the totals it keeps.
+    fn writer(&mut self) -> &mut Writer {
+        &mut self.writer
+    }
 }
 
 impl std::ops::Deref for WriterGuard<'_> {
     type Target = Connection;
     fn deref(&self) -> &Connection {
-        &self.conn
+        &self.writer.conn
     }
 }
 
 impl std::ops::DerefMut for WriterGuard<'_> {
     fn deref_mut(&mut self) -> &mut Connection {
-        &mut self.conn
+        &mut self.writer.conn
     }
 }
 
@@ -951,6 +968,13 @@ pub enum EventStoreError {
     Retired,
     #[error("event store full; existing events were retained")]
     Full,
+    /// The write would pass its [`PreparedPut::set_author_ceiling`].
+    #[error("the author's share of the event store is used up; existing events were retained")]
+    AuthorFull,
+    /// The write would use room its [`PreparedPut::set_held_back`] keeps for
+    /// others.
+    #[error("the rest of the event store is held back; existing events were retained")]
+    HeldBack,
     /// The disk, not the store's own byte budget, has too little free space
     /// to open or upgrade the store. Nothing was changed.
     #[error(
@@ -1635,7 +1659,7 @@ pub struct SqliteEventStore {
     // the writer connection.
     readers: Vec<Mutex<Reader>>,
     next_reader: AtomicUsize,
-    conn: Mutex<Connection>,
+    conn: Mutex<Writer>,
     /// The writer's statement deadline.
     budget: Budget,
     max_bytes: u64,
@@ -1805,22 +1829,27 @@ const V4_INDEXES: [(&str, &str); 7] = [
 /// same formulas as version 3, so an upgrade leaves `usage` and every quota
 /// where they were.
 fn charge_costs() -> [(&'static str, String); 5] {
+    charge_costs_by(|column| format!("length(CAST({column} AS BLOB))"))
+}
+
+/// [`charge_costs`] with `bytes` as the way to take a text column's length in
+/// bytes. The charge triggers are stored in every database with the one above,
+/// so that one never changes.
+fn charge_costs_by(bytes: impl Fn(&str) -> String) -> [(&'static str, String); 5] {
     [
         (
             "events",
             format!(
-                "length(CAST(ROW.json AS BLOB))+512+CASE WHEN ROW.kind=5 THEN 0 ELSE {DELETION_RESERVE_BYTES} END"
+                "{}+512+CASE WHEN ROW.kind=5 THEN 0 ELSE {DELETION_RESERVE_BYTES} END",
+                bytes("ROW.json")
             ),
         ),
-        ("tags", "length(CAST(ROW.value AS BLOB))+160".to_owned()),
-        (
-            "heads",
-            "length(CAST(ROW.coordinate AS BLOB))+256".to_owned(),
-        ),
+        ("tags", format!("{}+160", bytes("ROW.value"))),
+        ("heads", format!("{}+256", bytes("ROW.coordinate"))),
         ("deleted_ids", "192".to_owned()),
         (
             "deleted_coordinates",
-            "length(CAST(ROW.coordinate AS BLOB))+192".to_owned(),
+            format!("{}+192", bytes("ROW.coordinate")),
         ),
     ]
 }
@@ -2307,7 +2336,10 @@ PRAGMA user_version=2;"))?;
             maintenance,
             readers,
             next_reader: AtomicUsize::new(0),
-            conn: Mutex::new(conn),
+            conn: Mutex::new(Writer {
+                conn,
+                totals: AuthorTotals::default(),
+            }),
             budget,
             max_bytes,
             min_free_bytes,
@@ -2339,13 +2371,13 @@ PRAGMA user_version=2;"))?;
     /// The writer connection, with the WAL probe bound for as long as it is
     /// held. `conn` is locked nowhere else.
     fn lock(&self) -> Result<WriterGuard<'_>, EventStoreError> {
-        let conn = self.conn.lock().map_err(|_| EventStoreError::Poisoned)?;
+        let writer = self.conn.lock().map_err(|_| EventStoreError::Poisoned)?;
         let _probe = ProbeGuard::enter(
             self.maintenance
                 .background
                 .then_some(&self.maintenance.shared),
         );
-        Ok(WriterGuard { _probe, conn })
+        Ok(WriterGuard { _probe, writer })
     }
 
     /// Run `f` on a read-only connection, taking a free one if any, so
@@ -3465,6 +3497,8 @@ pub struct PreparedPut {
     ephemeral: bool,
     recheck: Option<Recheck>,
     byte_ceiling: u64,
+    author_ceiling: Option<u64>,
+    held_back: u64,
 }
 
 /// Asked, for the event it is given, whether its author is still authorised.
@@ -3535,6 +3569,8 @@ impl PreparedPut {
             ephemeral,
             recheck: None,
             byte_ceiling: u64::MAX,
+            author_ceiling: None,
+            held_back: 0,
         })
     }
 
@@ -3550,6 +3586,24 @@ impl PreparedPut {
     /// lets a room writer reserve space without excluding concurrent readers.
     pub fn set_byte_ceiling(&mut self, bytes: u64) {
         self.byte_ceiling = bytes;
+    }
+
+    /// Refuse this write if it adds to what its author is charged for in its
+    /// partition and leaves that above `bytes`. An author is charged for the
+    /// events they signed, whoever sent them, for those events' tags, and for
+    /// the records their replacements and deletions leave behind.
+    ///
+    /// The store adds up an author's rows when a write with a ceiling first
+    /// names them, and keeps the total in memory from then on.
+    pub fn set_author_ceiling(&mut self, bytes: u64) {
+        self.author_ceiling = Some(bytes);
+    }
+
+    /// Refuse this write if it adds to the store and leaves less than `bytes`
+    /// of its ceiling unused, so that the rest stays free for writes that
+    /// hold nothing back.
+    pub fn set_held_back(&mut self, bytes: u64) {
+        self.held_back = bytes;
     }
 
     /// Whether the author's authority still holds. Always true for a write
@@ -3670,6 +3724,8 @@ fn again(error: &EventStoreError) -> EventStoreError {
         }
         EventStoreError::Poisoned => EventStoreError::Poisoned,
         EventStoreError::Full => EventStoreError::Full,
+        EventStoreError::AuthorFull => EventStoreError::AuthorFull,
+        EventStoreError::HeldBack => EventStoreError::HeldBack,
         EventStoreError::DiskSpace { needed, available } => EventStoreError::DiskSpace {
             needed: *needed,
             available: *available,
@@ -3692,6 +3748,26 @@ fn again(error: &EventStoreError) -> EventStoreError {
 }
 
 pub type PutResult = Result<PutOutcome, EventStoreError>;
+
+/// What applying one event did.
+struct Applied {
+    outcome: PutOutcome,
+    /// A deletion that freed more than it took.
+    reclaimed: bool,
+    /// By how much its author's total moved. The store's moved by the same:
+    /// an event changes no row but its own author's.
+    change: i64,
+}
+
+impl Applied {
+    fn duplicate() -> Self {
+        Self {
+            outcome: PutOutcome::Duplicate,
+            reclaimed: false,
+            change: 0,
+        }
+    }
+}
 
 /// How one pass over a batch ended.
 enum BatchEnd {
@@ -3886,6 +3962,7 @@ impl SqliteEventStore {
     /// Ordinary household stores never call this operation.
     pub fn purge_room_database(&self) -> Result<u64, EventStoreError> {
         let mut conn = self.lock()?;
+        conn.writer().totals.forget();
         let tx = conn.transaction()?;
         let count = tx.query_row("SELECT count(*) FROM events", [], |row| {
             row.get::<_, i64>(0)
@@ -3920,6 +3997,7 @@ impl SqliteEventStore {
         let scope = visibility.key();
         let mut removed = Vec::new();
         let mut conn = self.lock()?;
+        conn.writer().totals.forget();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for id in ids {
             let author: Option<Vec<u8>> = probe(
@@ -3952,6 +4030,7 @@ impl SqliteEventStore {
         let author = author.as_bytes();
         let mut removed = Vec::new();
         let mut conn = self.lock()?;
+        conn.writer().totals.forget();
         loop {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let batch: Vec<Vec<u8>> = {
@@ -3987,7 +4066,8 @@ impl SqliteEventStore {
         &self,
         tx: &Connection,
         put: &PreparedPut,
-    ) -> Result<Result<(PutOutcome, bool), EventStoreError>, rusqlite::Error> {
+        author_total: Option<u64>,
+    ) -> Result<Result<Applied, EventStoreError>, rusqlite::Error> {
         let (logical_reserve, _) = self.reserves(put);
         let event = &put.event;
         let scope = put.visibility.key();
@@ -4017,7 +4097,7 @@ impl SqliteEventStore {
         )?
         .is_some()
         {
-            return Ok(Ok((PutOutcome::Duplicate, false)));
+            return Ok(Ok(Applied::duplicate()));
         }
         if kind != 5
             && probe(
@@ -4149,10 +4229,29 @@ impl SqliteEventStore {
         {
             return Ok(Err(EventStoreError::Full));
         }
-        Ok(Ok((
-            PutOutcome::Stored,
-            kind == 5 && used_after < used_before,
-        )))
+        // The caller's own two limits refuse only a write that adds to the
+        // store, so whoever has reached one can still delete, replace an
+        // event with a smaller one or send a copy again.
+        if let Some(added) = used_after.checked_sub(used_before).filter(|&n| n > 0) {
+            // With no total to go by, the author counts as over.
+            if put.author_ceiling.is_some_and(|ceiling| {
+                author_total.is_none_or(|total| total.saturating_add(added) > ceiling)
+            }) {
+                return Ok(Err(EventStoreError::AuthorFull));
+            }
+            if used_after
+                .saturating_add(logical_reserve)
+                .saturating_add(put.held_back)
+                > self.max_bytes.min(put.byte_ceiling)
+            {
+                return Ok(Err(EventStoreError::HeldBack));
+            }
+        }
+        Ok(Ok(Applied {
+            outcome: PutOutcome::Stored,
+            reclaimed: kind == 5 && used_after < used_before,
+            change: used_after as i64 - used_before as i64,
+        }))
     }
 
     #[cfg(test)]
@@ -4185,7 +4284,7 @@ impl SqliteEventStore {
     /// returned for the caller to give every event.
     fn run_batch(
         &self,
-        conn: &mut Connection,
+        writer: &mut Writer,
         batch: &[PreparedPut],
         idxs: &[usize],
         results: &mut [Option<PutResult>],
@@ -4198,6 +4297,8 @@ impl SqliteEventStore {
         for &i in idxs {
             results[i] = None;
         }
+        let Writer { conn, totals } = writer;
+        let mut authors = Pass::begin(totals, conn, idxs.iter().map(|&i| &batch[i]))?;
         // A test interrupt lands on the next VM step, not up to
         // `BUDGET_STEPS` later.
         #[cfg(test)]
@@ -4233,14 +4334,15 @@ impl SqliteEventStore {
                 std::thread::sleep(Duration::from_millis(ms));
             }
             let mut savepoint = tx.savepoint()?;
-            match self.apply_one(&savepoint, &batch[i]) {
-                Ok(Ok((outcome, reclaimed_here))) => {
+            match self.apply_one(&savepoint, &batch[i], authors.total(&batch[i])) {
+                Ok(Ok(applied)) => {
                     savepoint.commit()?;
-                    if outcome == PutOutcome::Stored && !batch[i].is_deletion() {
+                    if applied.outcome == PutOutcome::Stored && !batch[i].is_deletion() {
                         stored_ordinary.push(i);
                     }
-                    reclaimed |= reclaimed_here;
-                    results[i] = Some(Ok(outcome));
+                    reclaimed |= applied.reclaimed;
+                    authors.changed(&batch[i], applied.change);
+                    results[i] = Some(Ok(applied.outcome));
                 }
                 Ok(Err(refusal)) => {
                     savepoint.rollback()?;
@@ -4299,16 +4401,21 @@ impl SqliteEventStore {
         // Do not interrupt the commit with a timer that began at the first
         // statement.
         self.budget.disarm();
+        #[cfg(not(test))]
+        let committed = tx.commit();
         #[cfg(test)]
-        {
-            let code = self.commit_fault.load(AtomicOrdering::SeqCst);
-            if code != 0 {
-                return Err(
-                    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None).into(),
-                );
-            }
+        let committed = match self.commit_fault.load(AtomicOrdering::SeqCst) {
+            0 => tx.commit(),
+            code => Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            )),
+        };
+        if let Err(error) = committed {
+            authors.uncertain();
+            return Err(error.into());
         }
-        tx.commit()?;
+        authors.committed();
         self.commits.fetch_add(1, AtomicOrdering::Relaxed);
         Ok(BatchEnd::Committed { reclaimed })
     }
@@ -4331,7 +4438,7 @@ impl SqliteEventStore {
         let mut conn = self.lock()?;
         let mut results = [None, None];
         let end = self.run_batch(
-            &mut conn,
+            conn.writer(),
             pair,
             &[0, 1],
             &mut results,
@@ -4380,7 +4487,7 @@ impl SqliteEventStore {
         if in_memory {
             self.memory_journals.fetch_add(1, AtomicOrdering::Relaxed);
         }
-        self.settle_batch(&mut conn, batch, results, idxs);
+        self.settle_batch(conn.writer(), batch, results, idxs);
         // Whatever the writer runs next (an expiry sweep, a removal, a
         // batch with a deletion) starts from SQLite's default again.
         if in_memory {
@@ -4391,7 +4498,7 @@ impl SqliteEventStore {
     /// [`Self::commit_batch`] once the write lock is held.
     fn settle_batch(
         &self,
-        conn: &mut Connection,
+        writer: &mut Writer,
         batch: &[PreparedPut],
         results: &mut [Option<PutResult>],
         mut idxs: Vec<usize>,
@@ -4401,16 +4508,16 @@ impl SqliteEventStore {
         // their time without end.
         let began = std::time::Instant::now();
         while !idxs.is_empty() {
-            let end = self.run_batch(conn, batch, &idxs, results, began, false);
+            let end = self.run_batch(writer, batch, &idxs, results, began, false);
             // Never leave an expired timer on the connection for whatever
             // runs next, not even its BEGIN.
             self.budget.disarm();
             match end {
                 Ok(BatchEnd::Committed { reclaimed }) => {
                     if reclaimed {
-                        self.checkpoint_after_reclaim(conn);
+                        self.checkpoint_after_reclaim(&writer.conn);
                     }
-                    self.enforce_wal_ceiling(conn);
+                    self.enforce_wal_ceiling(&writer.conn);
                     return;
                 }
                 Ok(BatchEnd::Short { lost }) => {
@@ -4466,35 +4573,41 @@ impl EventStore for SqliteEventStore {
         Some(self)
     }
     fn expire(&self, now: u64) -> Result<usize, EventStoreError> {
-        let mut conn = self.lock()?;
+        let mut guard = self.lock()?;
+        let Writer { conn, totals } = guard.writer();
+        let now = now.min(i64::MAX as u64) as i64;
         // Expiry has its own deadline, rather than inheriting the history
         // query's timer. Each bounded transaction makes durable progress.
         self.budget.arm(EXPIRY_BUDGET);
         // Immediate, as in `run_batch`: see there.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let removed = tx.execute(
-            EXPIRE_SQL,
-            params![now.min(i64::MAX as u64) as i64, MAX_EXPIRE_EVENTS as i64],
-        );
+        // Read first, so that what the sweep frees is room for its authors
+        // at once. A store that limits no author holds no totals to move.
+        let freed = (!totals.is_empty()).then(|| Freed::read(&tx, now));
+        let removed = tx.execute(EXPIRE_SQL, params![now, MAX_EXPIRE_EVENTS as i64]);
         // Do not interrupt commit with a timer that began before the DELETE.
         // On an interrupted statement the transaction drops and rolls back.
         self.budget.disarm();
         let mut removed = removed?;
+        let freed = freed.map(|freed| freed.and_then(|freed| freed.checked(&tx, removed)));
         if removed < MAX_EXPIRE_EVENTS {
             removed += tx.execute(
                 "DELETE FROM local_receipts WHERE id IN (SELECT id FROM local_receipts
                  INDEXED BY local_expiry WHERE expires_at<=? ORDER BY expires_at LIMIT ?)",
-                params![
-                    now.min(i64::MAX as u64) as i64,
-                    (MAX_EXPIRE_EVENTS - removed) as i64
-                ],
+                params![now, (MAX_EXPIRE_EVENTS - removed) as i64],
             )?;
         }
-        tx.commit()?;
-        if removed > 0 {
-            self.checkpoint_after_reclaim(&conn);
+        let committed = tx.commit();
+        match freed {
+            Some(Ok(Some(freed))) if committed.is_ok() => totals.credit(&freed),
+            Some(_) => totals.forget(),
+            None => {}
         }
-        self.enforce_wal_ceiling(&conn);
+        committed?;
+        if removed > 0 {
+            self.checkpoint_after_reclaim(conn);
+        }
+        self.enforce_wal_ceiling(conn);
         Ok(removed)
     }
 
@@ -5447,6 +5560,7 @@ fn count_branch(binds: &mut Binds, vis: &str, at: &str, filter: &Filter) -> Opti
 
 #[cfg(test)]
 mod tests {
+    mod authors;
     mod paging;
     use super::*;
     use nostr::event::{EventBuilder, FinalizeEvent, Tag};
@@ -12013,6 +12127,17 @@ PRAGMA user_version=2;")).unwrap();
                 Value::Integer(MAX_EXPIRE_EVENTS as i64),
             ],
         );
+        same(
+            &super::authors::expiring_sql(),
+            &[
+                Value::Integer(NOW as i64),
+                Value::Integer(MAX_EXPIRE_EVENTS as i64),
+            ],
+        );
+        let author = Value::Blob(keys[0].public_key().as_bytes().to_vec());
+        for sql in super::authors::total_sql() {
+            same(&sql, &[Value::Integer(0), author.clone()]);
+        }
         same(inbox::BACKLOG, &[Value::Integer(NOW as i64)]);
         for sql in [inbox::ACTIVE, inbox::SEQUENTIAL] {
             same(
