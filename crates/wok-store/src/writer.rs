@@ -1029,18 +1029,20 @@ mod tests {
         let spy = Spy::open(&tmp);
         let writer = spy.writer(WriterLimits::default());
         let key = Keys::generate();
+        let mut fastest = Duration::MAX;
         for n in 0..5 {
             let began = Instant::now();
             // Nothing else is ever sent: a writer that waited for company
             // would sit out the whole deadline.
             let result = writer.submit_blocking(put(&note(&key, n)), Duration::from_secs(5));
+            fastest = fastest.min(began.elapsed());
             assert!(matches!(result, Ok(PutOutcome::Stored)));
-            assert!(
-                began.elapsed() < Duration::from_millis(500),
-                "a lone event waited {:?}",
-                began.elapsed()
-            );
         }
+        // A debounce would delay every one of them, a busy disk only some.
+        assert!(
+            fastest < Duration::from_millis(500),
+            "the fastest lone event waited {fastest:?}"
+        );
         writer.flush();
         let stats = writer.stats();
         assert_eq!((stats.batches, stats.largest_batch), (5, 1));

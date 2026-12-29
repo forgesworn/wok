@@ -4760,6 +4760,27 @@ mod tests {
         Some((id, event, signature_ok))
     }
 
+    /// Some versions of the hex decoder under `nostr` cut a longer value to
+    /// length and accept it.
+    #[test]
+    fn an_event_whose_hex_is_the_wrong_length_is_refused() {
+        let event = event(&Keys::generate(), 1, NOW, "x", &[]);
+        let json = serde_json::to_string(&event).unwrap();
+        for hex in [
+            event.id.to_hex(),
+            event.pubkey.to_hex(),
+            event.sig.to_string(),
+        ] {
+            for wrong in [format!("{hex}00"), hex[2..].to_owned()] {
+                let frame = format!("[\"EVENT\",{}]", json.replace(&hex, &wrong));
+                assert!(
+                    PreparedFrame::parse(frame.clone()).event.is_none(),
+                    "{frame}"
+                );
+            }
+        }
+    }
+
     /// Parsing an EVENT frame once, typed, accepts and refuses exactly the
     /// frames the `Value` route did, with the same id, event and signature
     /// verdict; refused frames still reach the session, which answers them as
