@@ -610,13 +610,13 @@ mod drain;
 #[path = "recovery.rs"]
 mod recovery;
 
-/// Both supported comparison tags use schema 5. Make a store in the old
-/// process, open it in the new one and prove that going backwards is refused.
+/// Release 0.9.1 is the last on schema 5. Make a store in its process, open it
+/// in the new one and prove that going backwards is refused.
 #[tokio::test]
 #[ignore = "needs a schema 5 release binary"]
 async fn a_release_store_upgrades_without_renewing_access_or_losing_history() {
     let previous = PathBuf::from(
-        std::env::var_os("WOK_PREVIOUS_ROOMD").expect("supply a schema 5 release binary"),
+        std::env::var_os("WOK_SCHEMA_5_ROOMD").expect("supply a schema 5 release binary"),
     );
     let node = Node::new();
     let start_previous = || Daemon {
