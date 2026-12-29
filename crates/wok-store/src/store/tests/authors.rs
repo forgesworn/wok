@@ -175,6 +175,48 @@ fn an_author_at_their_ceiling_can_repeat_replace_and_delete() {
     assert_eq!(assert_totals(&db), 1);
 }
 
+/// The limits may be set on a store that someone has already filled.
+#[test]
+fn an_author_far_over_their_ceiling_can_still_make_room() {
+    let tmp = TempDir::new().unwrap();
+    let mut db = store(&tmp);
+    let author = Keys::generate();
+    let long = "x".repeat(4000);
+    let notes: Vec<Event> = (0..6)
+        .map(|n| note(&author, &format!("{long}{n}")))
+        .collect();
+    let list = event(&author, 10_002, NOW, &long, &[]);
+    for event in notes.iter().chain([&list]) {
+        db.put(ROOM, event, NOW).unwrap();
+    }
+    let filled = usage(&db.lock().unwrap()).unwrap();
+    let ceiling = cost(&[&notes[0]]);
+    // The store is past what is held back too, though not full.
+    db.set_byte_ceiling(filled + 2 * ceiling);
+    let both = |event: &Event| {
+        let mut put = limited(event, ceiling);
+        put.set_held_back(4 * ceiling);
+        put
+    };
+
+    let another = note(&author, "another");
+    assert!(author_full(&put(&db, both(&another))));
+    let shorter = event(&author, 10_002, NOW + 1, "short", &[]);
+    assert!(stored(&put(&db, both(&shorter))));
+    let mut total = held(&db)[&key(&author)];
+    assert!(total < filled);
+    for note in &notes[..3] {
+        let deletion = event(&author, 5, NOW, "", &[tag("e", note.id.to_hex())]);
+        assert!(stored(&put(&db, both(&deletion))));
+        let left = held(&db)[&key(&author)];
+        assert!(left < total);
+        total = left;
+    }
+    assert!(total > 2 * ceiling, "still well over after every one");
+    assert!(author_full(&put(&db, both(&another))));
+    assert_eq!(assert_totals(&db), 1);
+}
+
 #[test]
 fn an_expiry_sweep_frees_its_authors_room_at_once() {
     let tmp = TempDir::new().unwrap();

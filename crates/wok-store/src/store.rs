@@ -3594,7 +3594,9 @@ impl PreparedPut {
     /// the records their replacements and deletions leave behind.
     ///
     /// The store adds up an author's rows when a write with a ceiling first
-    /// names them, and keeps the total in memory from then on.
+    /// names them, and keeps the total in memory from then on. It does not see
+    /// what another store open on the same file writes, so send every write to
+    /// one store.
     pub fn set_author_ceiling(&mut self, bytes: u64) {
         self.author_ceiling = Some(bytes);
     }
