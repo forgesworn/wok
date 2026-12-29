@@ -587,20 +587,28 @@ async fn strangers_holding_every_connection_do_not_keep_a_member_out() {
     let dir = TempDir::new().unwrap();
     let alice = Keys::generate();
     let relay = start(dir.path(), &[&alice]).await;
-    let mut strangers = Vec::new();
-    for _ in 0..32 {
+    // The oldest signs in with a key the relay refuses, which keeps no place.
+    // The others say nothing.
+    let (mut refused, challenge) = connect(&relay.url).await;
+    let reply = auth(&mut refused, &relay.url, &challenge, &Keys::generate()).await;
+    assert_eq!(reply[2], false, "{reply}");
+    let mut strangers = vec![refused];
+    for _ in 1..32 {
         strangers.push(connect(&relay.url).await.0);
     }
 
     let mut socket = member(&relay.url, &alice).await;
     let stored = publish(&mut socket, &note(&alice, "let in")).await;
     assert_eq!(stored[2], true, "{stored}");
+    let _another = member(&relay.url, &alice).await;
 
-    // The first stranger made way, told to come back later. No other did.
-    let (frames, code) = until_closed(&mut strangers[0]).await;
-    assert!(frames.is_empty(), "{frames:?}");
-    assert_eq!(code, Some(1013));
-    for stranger in &mut strangers[1..] {
+    // The two oldest made way, told to come back later. No other did.
+    for stranger in &mut strangers[..2] {
+        let (frames, code) = until_closed(stranger).await;
+        assert!(frames.is_empty(), "{frames:?}");
+        assert_eq!(code, Some(1013));
+    }
+    for stranger in &mut strangers[2..] {
         send(stranger, json!(["COUNT", "c", {}])).await;
         assert_eq!(receive(stranger).await[0], "CLOSED", "still served");
     }
