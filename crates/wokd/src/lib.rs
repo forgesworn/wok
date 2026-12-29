@@ -783,8 +783,19 @@ enum LockError {
     Io(std::io::Error),
 }
 
-/// Take the data directory's lock file, held until the file is dropped.
-fn lock_data_dir(dir: &std::path::Path) -> Result<std::fs::File, LockError> {
+/// The data directory's lock, held until this is dropped.
+struct DataDirLock(std::fs::File);
+
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a process started at this moment
+        // holds a copy of it for an instant, and the lock along with it.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+/// Take the lock on the data directory's lock file.
+fn lock_data_dir(dir: &std::path::Path) -> Result<DataDirLock, LockError> {
     use fs2::FileExt as _;
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).write(true);
@@ -795,7 +806,7 @@ fn lock_data_dir(dir: &std::path::Path) -> Result<std::fs::File, LockError> {
     }
     let file = options.open(dir.join("wokd.lock")).map_err(LockError::Io)?;
     match file.try_lock_exclusive() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(DataDirLock(file)),
         // The raw OS code, not the kind: on Windows a held lock's kind is a
         // catch-all that other I/O errors share.
         Err(error)
@@ -1150,6 +1161,17 @@ mod tests {
             Some(1),
             "a new one after a quiet spell"
         );
+    }
+
+    #[test]
+    fn a_dropped_lock_is_free_while_a_copy_of_its_file_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_data_dir(dir.path()).ok().unwrap();
+        // What a process holds between its start and its own program.
+        let _copy = held.0.try_clone().unwrap();
+        assert!(matches!(lock_data_dir(dir.path()), Err(LockError::Held)));
+        drop(held);
+        assert!(lock_data_dir(dir.path()).is_ok());
     }
 
     #[test]
