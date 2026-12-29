@@ -29,16 +29,15 @@
 //! partition's stream (everything published since it attached, less what its
 //! reader has taken), so the queues' union is the longest of them, which the
 //! per-queue limit caps at 4 MiB. Two partitions give at most
-//! 2 x 4 MiB = 8 MiB charged in queues. On top of that each connection holds
-//! at most one event it has taken off its queue and is writing out (32
-//! connections, the `event_relay` route permits, times a 256 KiB event, 8 MiB
-//! if every one is a different old event), and that stays charged until it
-//! is sent. So at most 16 MiB is charged, which is [`LIVE_TOTAL_BYTES`]: the
-//! total only binds if every one of those coincides, and then it evicts the
-//! largest queue rather than failing. Charged bytes are roughly 1.5 to 2
-//! times that as real heap, so about 24 to 32 MiB at worst on a phone
-//! keeper, against up to 32 x 4 MiB charged (128 MiB, 200 MiB or more real)
-//! when each overflowed queue stayed pinned until its connection noticed.
+//! 2 x 4 MiB = 8 MiB charged in queues, and the total never binds. On top of
+//! that each connection holds at most one event it has taken off its queue
+//! and is writing out, which is no longer charged: 8 MiB if each of 32
+//! connections, a door's default, has a different 256 KiB event, and more in
+//! proportion where the application permits more connections. Real heap is
+//! roughly 1.5 to 2 times those 16 MiB, so about 24 to 32 MiB at worst on a
+//! phone keeper, against up to 32 x 4 MiB charged (128 MiB, 200 MiB or more
+//! real) when each overflowed queue stayed pinned until its connection
+//! noticed.
 //!
 //! With custom limits above those a total can bind sooner; eviction then
 //! takes every queue's lock on each pass and may evict several queues in
