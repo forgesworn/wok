@@ -8,6 +8,9 @@ Usage:
 Only normal (runtime) dependencies of the two binaries are followed, so
 dev-dependencies and build scripts never appear. Output names files, never
 local paths, so it is identical on every machine given the same Cargo.lock.
+
+No versions are written. A dependency update makes the file stale only when it
+adds or removes a crate or changes a licence, which someone should then read.
 """
 import json
 import subprocess
@@ -62,14 +65,13 @@ for platform in platforms:
 header = ("Third-party dependencies of wok-roomd and wokd (runtime dependencies only) on\n"
           "macOS arm64, Linux arm64/x86_64 and Windows x64.\n"
           "Other targets require their own licence collection before distribution.\n"
+          "Cargo.lock at the same revision records the version of each crate.\n"
           "Regenerate: python3 scripts/licences.py\n")
-sections = [header]
-count = 0
+notices = set()
 missing = []
-for package in sorted(packages.values(), key=lambda p: (p["name"], p["version"])):
+for package in packages.values():
     if package["source"] is None:
         continue
-    count += 1
     base = Path(package["manifest_path"]).parent
     files = set()
     for path in base.rglob("*"):
@@ -83,7 +85,7 @@ for package in sorted(packages.values(), key=lambda p: (p["name"], p["version"])
     if not files and spdx != "CC0-1.0" and not (spdx and "MIT" in spdx.replace("(", " ").replace(")", " ").split()):
         missing.append(f"{package['name']} {package['version']} ({spdx})")
         continue
-    sections.append(f"\n{'=' * 72}\n{package['name']} {package['version']}\nSPDX: {spdx}\n")
+    sections = [f"\n{'=' * 72}\n{package['name']}\nSPDX: {spdx}\n"]
     if not files and spdx != "CC0-1.0":
         # The crate omits its licence text, which lives in the upstream repository.
         # Supply the standard MIT text with the authors from Cargo.toml.
@@ -96,14 +98,17 @@ for package in sorted(packages.values(), key=lambda p: (p["name"], p["version"])
                         "https://creativecommons.org/publicdomain/zero/1.0/legalcode\n")
     for path in sorted(files, key=lambda p: (str(p.relative_to(base)))):
         sections.append(f"\n--- {path.relative_to(base).as_posix()} ---\n" + path.read_text(encoding="utf-8", errors="replace"))
+    # Two versions of one crate with the same licence share a notice.
+    notices.add((package["name"], "\n".join(sections)))
 if missing:
-    sys.exit("missing licence files for: " + ", ".join(missing))
-text = "\n".join(line.rstrip() for line in "\n".join(sections).splitlines()).rstrip() + "\n"
+    sys.exit("missing licence files for: " + ", ".join(sorted(missing)))
+text = "\n".join([header, *(notice for _, notice in sorted(notices))])
+text = "\n".join(line.rstrip() for line in text.splitlines()).rstrip() + "\n"
 
 if "--check" in sys.argv[1:]:
     if not output.is_file() or output.read_text(encoding="utf-8") != text:
         sys.exit("THIRD_PARTY_LICENSES.txt is stale: run python3 scripts/licences.py and commit it")
-    print(f"THIRD_PARTY_LICENSES.txt is current ({count} dependency notices)")
+    print(f"THIRD_PARTY_LICENSES.txt is current ({len(notices)} dependency notices)")
 else:
     output.write_text(text, encoding="utf-8", newline="\n")
-    print(f"Collected {count} dependency notices")
+    print(f"Collected {len(notices)} dependency notices")
