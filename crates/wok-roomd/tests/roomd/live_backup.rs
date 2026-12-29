@@ -38,14 +38,16 @@ async fn live_backup_preserves_room_isolation_and_closed_rooms_but_requires_fres
     assert!(charged > 0);
     let backup = node.private().join("backup");
     assert!(
-        Command::new(env!("CARGO_BIN_EXE_wok-roomd"))
-            .args(["backup", "--data"])
-            .arg(node.private().join("rooms"))
-            .arg("--to")
-            .arg(&backup)
-            .status()
-            .unwrap()
-            .success()
+        spawn(
+            Command::new(env!("CARGO_BIN_EXE_wok-roomd"))
+                .args(["backup", "--data"])
+                .arg(node.private().join("rooms"))
+                .arg("--to")
+                .arg(&backup)
+        )
+        .wait()
+        .unwrap()
+        .success()
     );
     publish(&mut first, &message(&alice, 3)).await;
     assert!(bytes(&node).await > charged);
@@ -55,14 +57,16 @@ async fn live_backup_preserves_room_isolation_and_closed_rooms_but_requires_fres
 
     let restored = Node::new();
     assert!(
-        Command::new(env!("CARGO_BIN_EXE_wok-roomd"))
-            .args(["restore", "--from"])
-            .arg(&backup)
-            .arg("--data")
-            .arg(restored.private().join("rooms"))
-            .status()
-            .unwrap()
-            .success()
+        spawn(
+            Command::new(env!("CARGO_BIN_EXE_wok-roomd"))
+                .args(["restore", "--from"])
+                .arg(&backup)
+                .arg("--data")
+                .arg(restored.private().join("rooms"))
+        )
+        .wait()
+        .unwrap()
+        .success()
     );
     let _relay = restored.start().await;
     assert_eq!(bytes(&restored).await, charged);

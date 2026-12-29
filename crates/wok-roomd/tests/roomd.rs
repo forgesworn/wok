@@ -14,6 +14,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tempfile::TempDir;
@@ -30,12 +31,20 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// Held while a port is probed and while a process is started. macOS marks a
+/// new socket close-on-exec in a second step, so a process started between the
+/// two inherits another test's probe and keeps its port.
+static STARTING: Mutex<()> = Mutex::new(());
+
+fn spawn(command: &mut Command) -> Child {
+    let _starting = STARTING.lock().unwrap();
+    command.spawn().unwrap()
+}
+
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    let _starting = STARTING.lock().unwrap();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    probe.local_addr().unwrap().port()
 }
 
 /// A running `wok-roomd`. Killed if a test fails before stopping it.
@@ -45,9 +54,8 @@ struct Daemon {
 
 impl Daemon {
     fn signal(&self, name: &str) {
-        let sent = Command::new("kill")
-            .args([name, &self.child.id().to_string()])
-            .status()
+        let sent = spawn(Command::new("kill").args([name, &self.child.id().to_string()]))
+            .wait()
             .unwrap();
         assert!(sent.success(), "kill {name}");
     }
@@ -133,12 +141,12 @@ impl Node {
     }
 
     fn spawn(&self, arguments: &[String]) -> Daemon {
-        let child = Command::new(env!("CARGO_BIN_EXE_wok-roomd"))
-            .args(arguments)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let child = spawn(
+            Command::new(env!("CARGO_BIN_EXE_wok-roomd"))
+                .args(arguments)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped()),
+        );
         Daemon { child }
     }
 
