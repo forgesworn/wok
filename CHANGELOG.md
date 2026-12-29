@@ -24,6 +24,9 @@
 - Six yanked dependency versions are replaced.
 - `THIRD_PARTY_LICENSES.txt` leaves out version numbers, which `Cargo.lock`
   records.
+- `scripts/check-roomd` compares against 0.10.0 and still upgrades a store
+  from 0.9.1, the last release on schema 5. Outside Linux x86-64 it now needs
+  `WOK_SCHEMA_5_ROOMD` as well as `WOK_PREVIOUS_ROOMD`.
 
 ## 0.10.0 - 2026-12-20
 

@@ -289,20 +289,22 @@ behind a proxy, a mobile network or a particular phone.
 
 ### Load, interruption and recovery
 
-`scripts/check-roomd` checks a Linux x86-64 candidate against the pinned
-0.9.1 archive and executable digests. On another platform set
-`WOK_PREVIOUS_ROOMD` to the absolute path of a verified 0.9.1 binary.
-The comparison alternates versions on the same host, discards a warm-up
-and flags a median slowdown over 25% across five runs of 128 clients in
-four rooms. The timed interval runs from the first writes until all
-acknowledgements and expected deliveries arrive. It excludes setup.
+`scripts/check-roomd` checks a Linux x86-64 candidate against two earlier
+releases, 0.10.0 for speed and 0.9.1 for the upgrade from schema 5, whose
+archive and executable digests are pinned. On another platform set
+`WOK_PREVIOUS_ROOMD` and `WOK_SCHEMA_5_ROOMD` to the absolute paths of
+verified 0.10.0 and 0.9.1 binaries. The comparison alternates versions on
+the same host, discards a warm-up and flags a median slowdown over 25%
+across five runs of 128 clients in four rooms. The timed interval runs from
+the first writes until all acknowledgements and expected deliveries arrive.
+It excludes setup.
 
 Separate 128- and 256-connection runs verify event ids and delivery order.
 The reconnect test drops a WebSocket, changes its simulated proxy address,
 checks missed history and tries again after withdrawal. The recovery tests
 exercise a stopped copy and the live backup command. Both retain the salt
 and tombstones and require a new supervisor lease after restoration. The
-upgrade test writes through the previous daemon, opens the store with the
+upgrade test writes through the 0.9.1 daemon, opens the store with the
 candidate, checks that the old daemon refuses the newer schema and then
 reopens it with the candidate.
 

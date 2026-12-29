@@ -1,24 +1,36 @@
 #!/usr/bin/env bash
-# Compare a candidate with the pinned Linux x86-64 release, then run the
-# larger load cases and the 30-minute soak. WOK_SOAK_SECONDS overrides it.
+# Compare a candidate with the pinned Linux x86-64 release, upgrade a store
+# from the last release on schema 5, then run the larger load cases and the
+# 30-minute soak. WOK_SOAK_SECONDS overrides it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-if [[ -z "${WOK_PREVIOUS_ROOMD:-}" ]]; then
+# Download a release and check the digests of its archive and its executable.
+# Call it as a plain command: `set -e` does not reach into `$(...)` or `if`.
+fetch() {
+    local name="wok-roomd-$1-linux-x64"
     if [[ $(uname -sm) != 'Linux x86_64' ]]; then
-        echo "Set WOK_PREVIOUS_ROOMD to the verified 0.9.1 binary for this host" >&2
+        echo "Set $4 to the verified $1 binary for this host" >&2
         exit 1
     fi
-    name=wok-roomd-0.9.1-linux-x64
-    curl -fsSL --retry 3 "https://github.com/forgesworn/wok/releases/download/v0.9.1/$name.tar.gz" > "$scratch/archive"
+    curl -fsSL --retry 3 "https://github.com/forgesworn/wok/releases/download/v$1/$name.tar.gz" > "$scratch/archive"
     (
         cd "$scratch"
-        echo '845675b20dc2da5d4b030e950b386a0f223f93bad7ab9dcf6cf1fe3c33a4f7f7  archive' | sha256sum -c -
+        echo "$2  archive" | sha256sum -c -
         tar -xzf archive "$name/wok-roomd"
-        echo "47658f6d70acee432621f73df2e460325ea60e78d7970c8216a0f60c12775c4e  $name/wok-roomd" | sha256sum -c -
+        echo "$3  $name/wok-roomd" | sha256sum -c -
     )
-    export WOK_PREVIOUS_ROOMD="$scratch/$name/wok-roomd"
+    export "$4=$scratch/$name/wok-roomd"
+}
+if [[ -z "${WOK_PREVIOUS_ROOMD:-}" ]]; then
+    fetch 0.10.0 d0c52b1efd6c1059eca1d6bb00c123b58c412e6acfe69ae86e0b17f8728dbce2 \
+        2efb6cada63e19fc7cf3d4ee8d262691ac681961f48ed3109cb84fe5a6dde08e WOK_PREVIOUS_ROOMD
+fi
+if [[ -z "${WOK_SCHEMA_5_ROOMD:-}" ]]; then
+    fetch 0.9.1 845675b20dc2da5d4b030e950b386a0f223f93bad7ab9dcf6cf1fe3c33a4f7f7 \
+        47658f6d70acee432621f73df2e460325ea60e78d7970c8216a0f60c12775c4e WOK_SCHEMA_5_ROOMD
 fi
 test -x "$WOK_PREVIOUS_ROOMD"
+test -x "$WOK_SCHEMA_5_ROOMD"
 cargo test --locked --release -p wok-roomd --test roomd -- --include-ignored --test-threads=1 --nocapture
