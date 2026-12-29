@@ -56,7 +56,7 @@ impl Stack {
             Path::new("/data"),
             &[keeper],
             url,
-            "listen = \"0.0.0.0:7447\"\nsockets_per_address = 32\n",
+            "listen = \"0.0.0.0:7447\"\nsockets_per_address = 256\n",
         );
         std::fs::write(dir.join("wokd.toml"), config).unwrap();
         let ca = certificates(dir);

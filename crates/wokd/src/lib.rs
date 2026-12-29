@@ -40,11 +40,19 @@ use wok_ws::{Admission, Admitted, Door, PATH, Timings};
 /// Where the relay listens unless the configuration says otherwise.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7447";
 
+/// Connections the relay holds at once, unless the configuration says
+/// otherwise. When every one is taken, a new connection takes the place of
+/// the one that has gone longest without authenticating, and is refused only
+/// when they have all authenticated. So strangers cannot fill the relay by
+/// connecting and saying nothing, but members who hold every connection keep
+/// the next member out.
+pub const MAX_CONNECTIONS: usize = 32;
+
 /// Sockets one connecting address may hold at once, unless the
-/// configuration says otherwise. Nothing identifies a client before it
-/// authenticates, so without a cap a stranger could hold every connection
-/// slot until the AUTH deadline. Behind a proxy every client shares the
-/// proxy's address and the cap means little.
+/// configuration says otherwise. Behind a proxy every client shares the
+/// proxy's address, so there it must be at least [`MAX_CONNECTIONS`], which
+/// turns the cap off: a client refused for its address never reaches the
+/// relay's own limit, and takes nobody's place.
 pub const SOCKETS_PER_ADDRESS: usize = 8;
 
 /// How long a connection may stay unauthenticated, unless the configuration
@@ -63,10 +71,9 @@ pub const RELAY_INFORMATION: bool = true;
 /// The runtime's worker threads, unless the configuration says otherwise.
 /// tokio's own default is one per core, and every worker keeps buffers and
 /// allocator state of its own. Store work runs on the blocking pool and the
-/// store's own threads, not on the workers, and a door holds at most 32
-/// connections, so a group's relay needs few. Only the `wokd` binary applies
-/// it, when it builds its runtime; [`run`] and [`serve`] use whatever
-/// runtime calls them.
+/// store's own threads, not on the workers, so a group's relay needs few.
+/// Only the `wokd` binary applies it, when it builds its runtime; [`run`]
+/// and [`serve`] use whatever runtime calls them.
 pub const WORKERS: usize = 2;
 
 /// The most threads the runtime's blocking pool may hold. Each EVENT frame's
@@ -207,9 +214,10 @@ impl KeeperAccess for Members {
 /// for each. A loopback peer is not capped here (the door's own connection
 /// budget still holds): with the default loopback bind, every local client
 /// and everything behind a local proxy shares one address. That leaves a
-/// local proxy's clients uncapped by address, so the AUTH deadline is what
-/// stops a stranger holding a slot for long. A request with no connecting
-/// address is refused.
+/// local proxy's clients uncapped by address; what keeps strangers among
+/// them from holding the relay is that a connection which has not
+/// authenticated makes way when the budget is full ([`MAX_CONNECTIONS`]). A
+/// request with no connecting address is refused.
 pub struct PerAddress {
     limit: usize,
     slots: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
@@ -270,6 +278,7 @@ struct File {
     max_store_bytes: u64,
     min_free_bytes: u64,
     members: Vec<String>,
+    max_connections: Option<usize>,
     sockets_per_address: Option<usize>,
     auth_deadline_secs: Option<u64>,
     relay_information: Option<bool>,
@@ -291,6 +300,8 @@ pub struct Config {
     pub min_free_bytes: u64,
     /// The group's public keys.
     pub members: Vec<PublicKey>,
+    /// See [`MAX_CONNECTIONS`].
+    pub max_connections: usize,
     /// See [`SOCKETS_PER_ADDRESS`].
     pub sockets_per_address: usize,
     /// See [`AUTH_DEADLINE_SECS`].
@@ -320,6 +331,8 @@ pub enum ConfigError {
     Url,
     #[error("listen must be an IP address and port, such as {DEFAULT_LISTEN}")]
     Listen,
+    #[error("max_connections must be from 1 to 256")]
+    MaxConnections,
     #[error("sockets_per_address must be at least 1")]
     SocketsPerAddress,
     #[error("max_store_bytes must be more than 0")]
@@ -387,6 +400,10 @@ impl Config {
                 PublicKey::from_bech32(entry).map_err(|_| ConfigError::NotNpub(index))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let max_connections = file.max_connections.unwrap_or(MAX_CONNECTIONS);
+        if !(1..=256).contains(&max_connections) {
+            return Err(ConfigError::MaxConnections);
+        }
         let sockets_per_address = file.sockets_per_address.unwrap_or(SOCKETS_PER_ADDRESS);
         if sockets_per_address == 0 {
             return Err(ConfigError::SocketsPerAddress);
@@ -409,11 +426,23 @@ impl Config {
             max_store_bytes: file.max_store_bytes,
             min_free_bytes: file.min_free_bytes,
             members,
+            max_connections,
             sockets_per_address,
             auth_deadline: Duration::from_secs(auth_deadline_secs),
             relay_information: file.relay_information.unwrap_or(RELAY_INFORMATION),
             workers,
         })
+    }
+
+    /// The cap [`PerAddress`] applies. One no lower than the relay's own
+    /// limit must not refuse anyone: that is for the door, which can give a
+    /// newcomer the place of a connection that has not authenticated.
+    fn address_limit(&self) -> usize {
+        if self.sockets_per_address < self.max_connections {
+            self.sockets_per_address
+        } else {
+            Semaphore::MAX_PERMITS
+        }
     }
 }
 
@@ -464,6 +493,10 @@ pub fn reload(running: &Config, members: &Members, next: Config) -> Reloaded {
     differs(
         "min_free_bytes",
         running.min_free_bytes != next.min_free_bytes,
+    );
+    differs(
+        "max_connections",
+        running.max_connections != next.max_connections,
     );
     differs(
         "sockets_per_address",
@@ -569,8 +602,11 @@ pub async fn serve(
             defaults.heartbeat(),
             defaults.idle_deadline(),
         ),
-    );
-    let admission = Arc::new(PerAddress::new(config.sockets_per_address));
+    )
+    // The second figure is the public door's share, and none is served.
+    .with_connection_limits(config.max_connections, 0)
+    .with_unauthenticated_replacement();
+    let admission = Arc::new(PerAddress::new(config.address_limit()));
     let admitting = Arc::clone(&admission) as Arc<dyn Admission>;
     let app = if config.relay_information {
         door.sheltered_router_with_information(config.url, admitting)
@@ -747,8 +783,19 @@ enum LockError {
     Io(std::io::Error),
 }
 
-/// Take the data directory's lock file, held until the file is dropped.
-fn lock_data_dir(dir: &std::path::Path) -> Result<std::fs::File, LockError> {
+/// The data directory's lock, held until this is dropped.
+struct DataDirLock(std::fs::File);
+
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a process started at this moment
+        // holds a copy of it for an instant, and the lock along with it.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+/// Take the lock on the data directory's lock file.
+fn lock_data_dir(dir: &std::path::Path) -> Result<DataDirLock, LockError> {
     use fs2::FileExt as _;
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).write(true);
@@ -759,7 +806,7 @@ fn lock_data_dir(dir: &std::path::Path) -> Result<std::fs::File, LockError> {
     }
     let file = options.open(dir.join("wokd.lock")).map_err(LockError::Io)?;
     match file.try_lock_exclusive() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(DataDirLock(file)),
         // The raw OS code, not the kind: on Windows a held lock's kind is a
         // catch-all that other I/O errors share.
         Err(error)
@@ -833,11 +880,12 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_are_loopback_and_eight_sockets_an_address() {
+    fn the_defaults_are_loopback_32_connections_and_eight_an_address() {
         let alice = Keys::generate();
         let config = Config::from_toml(&file(&format!("\"{}\"", npub(&alice)), "")).unwrap();
         assert_eq!(config.listen, DEFAULT_LISTEN.parse().unwrap());
         assert!(config.listen.ip().is_loopback());
+        assert_eq!(config.max_connections, 32);
         assert_eq!(config.sockets_per_address, SOCKETS_PER_ADDRESS);
         assert_eq!(
             config.auth_deadline,
@@ -846,6 +894,24 @@ mod tests {
         assert_eq!(config.members, vec![alice.public_key()]);
         assert_eq!(config.relay_information, RELAY_INFORMATION);
         assert_eq!(config.workers, WORKERS);
+    }
+
+    #[test]
+    fn the_connection_limit_is_from_1_to_256() {
+        let alice = Keys::generate();
+        let members = format!("\"{}\"", npub(&alice));
+        for limit in [1, 256] {
+            let config =
+                Config::from_toml(&file(&members, &format!("max_connections = {limit}"))).unwrap();
+            assert_eq!(config.max_connections, limit);
+        }
+        for limit in [0, 257] {
+            assert_eq!(
+                Config::from_toml(&file(&members, &format!("max_connections = {limit}")))
+                    .unwrap_err(),
+                ConfigError::MaxConnections
+            );
+        }
     }
 
     #[test]
@@ -979,6 +1045,32 @@ mod tests {
     }
 
     #[test]
+    fn an_address_cap_no_lower_than_the_relays_limit_refuses_nobody() {
+        let alice = Keys::generate();
+        let members = format!("\"{}\"", npub(&alice));
+        let admitted = |per_address: usize| {
+            let config = Config::from_toml(&file(
+                &members,
+                &format!("max_connections = 4\nsockets_per_address = {per_address}"),
+            ))
+            .unwrap();
+            let admission = PerAddress::new(config.address_limit());
+            // Every client of a proxy on another host has its address.
+            let held: Vec<_> = (0..10)
+                .map_while(|port| {
+                    admission
+                        .admit(&from(&format!("203.0.113.5:{}", 1000 + port)))
+                        .ok()
+                })
+                .collect();
+            held.len()
+        };
+        assert_eq!(admitted(3), 3);
+        assert_eq!(admitted(4), 10);
+        assert_eq!(admitted(usize::MAX >> 1), 10, "and no figure is too large");
+    }
+
+    #[test]
     fn a_replaced_set_is_announced_after_the_swap_and_the_same_set_is_not() {
         let (alice, bob, carol) = (Keys::generate(), Keys::generate(), Keys::generate());
         let members = Members::new([alice.public_key(), bob.public_key()]);
@@ -1024,8 +1116,8 @@ mod tests {
 
         let changed = file(
             &format!("\"{}\"", npub(&bob)),
-            "listen = \"127.0.0.1:7448\"\nsockets_per_address = 2\nauth_deadline_secs = 30\n\
-             relay_information = false\nworkers = 3",
+            "listen = \"127.0.0.1:7448\"\nmax_connections = 64\nsockets_per_address = 2\n\
+             auth_deadline_secs = 30\nrelay_information = false\nworkers = 3",
         )
         .replace(
             "ws://relay.example:7447/events",
@@ -1043,6 +1135,7 @@ mod tests {
                 "data_dir",
                 "max_store_bytes",
                 "min_free_bytes",
+                "max_connections",
                 "sockets_per_address",
                 "auth_deadline_secs",
                 "relay_information",
@@ -1068,6 +1161,17 @@ mod tests {
             Some(1),
             "a new one after a quiet spell"
         );
+    }
+
+    #[test]
+    fn a_dropped_lock_is_free_while_a_copy_of_its_file_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_data_dir(dir.path()).ok().unwrap();
+        // What a process holds between its start and its own program.
+        let _copy = held.0.try_clone().unwrap();
+        assert!(matches!(lock_data_dir(dir.path()), Err(LockError::Held)));
+        drop(held);
+        assert!(lock_data_dir(dir.path()).is_ok());
     }
 
     #[test]

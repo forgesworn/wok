@@ -81,13 +81,15 @@ docker run --rm -p 127.0.0.1:7447:7447 \
   -v wok-data:/data localhost/wokd:dev
 ```
 
-In that configuration, use `data_dir = "/data"` and `listen =
-"0.0.0.0:7447"`. Inside a container, loopback is the container's own, so a
-relay left on the default `127.0.0.1:7447` cannot be reached through the
-published port. The `-p 127.0.0.1:7447:7447` above still keeps it on the
-host's loopback. The [Compose deployment bundle](../../deploy/README.md)
-adds TLS and keeps this listener private; do not expose plain `ws://` beyond
-loopback or a deliberately isolated network.
+In that configuration, use `data_dir = "/data"`, `listen = "0.0.0.0:7447"`
+and `sockets_per_address = 256`. Inside a container, loopback is the
+container's own, so a relay left on the default `127.0.0.1:7447` cannot be
+reached through the published port, and every client on the host has the same
+address, which the default cap would hold to 8 sockets between them. The
+`-p 127.0.0.1:7447:7447` above still keeps it on the host's loopback. The
+[Compose deployment bundle](../../deploy/README.md) adds TLS and keeps this
+listener private; do not expose plain `ws://` beyond loopback or a
+deliberately isolated network.
 
 For a health check, `wokd probe --config <file>` exits 0 when the relay that
 file configures accepts a connection within five seconds, on loopback if its
@@ -185,12 +187,27 @@ docker run --rm -v "$PWD/wokd.toml:/etc/wokd/wokd.toml:ro" -v wok-data:/data \
 ## Limits
 
 These are the limits Wok's doors keep, and they bound how large a group one
-instance suits: 32 connections in all, 120 frames a minute for each, at most
-128 events for each query. A connection has 15 seconds to authenticate
-(`auth_deadline_secs`). Each remote address may hold 8 sockets at once
-(`sockets_per_address`); loopback is not capped, so behind a local proxy no
-client is, and the connection budget and the AUTH deadline are what hold
-strangers back.
+instance suits: 32 connections in all (`max_connections`, up to 256), 120
+frames a minute for each, at most 128 events for each query. A connection has
+15 seconds to authenticate (`auth_deadline_secs`).
+
+When every connection is taken, a new one gets the place of the one that has
+gone longest without authenticating, which is closed with code 1013. A
+connection that has authenticated keeps its place, and a new one is refused
+with 503 only when they all have. So strangers cannot use up the relay's
+connections by opening them and saying nothing. By opening them fast enough
+they can still push out a member who is part way through authenticating:
+limit how fast connections arrive in your proxy. A member whose signer is
+waiting for its owner's approval is the easiest to push out.
+
+Each remote address may hold 8 sockets at once (`sockets_per_address`).
+Loopback is not capped. In a container, or behind a proxy on another host,
+every client may reach the relay from the same address. There, set
+`sockets_per_address` to at least `max_connections`, which turns the cap off.
+With less, strangers can use up that address's sockets and keep members out.
+
+Each connection takes an open file and some memory, so check the open-file
+limit (`ulimit -n`) before raising `max_connections` far.
 
 The relay runs on 2 worker threads (`workers`) rather than one per core,
 with its store's work on threads of its own. Signature checks and each

@@ -5,9 +5,10 @@ data_dir = "/data"
 max_store_bytes = 1073741824
 min_free_bytes = 268435456
 
-# All proxied sockets share the proxy's address at the daemon. The proxy
-# caps each source address at four; the daemon caps the relay at 32 total.
-sockets_per_address = 32
+# Every proxied socket has the proxy's address here, so turn off the relay's
+# own cap for each address: keep this at least as high as max_connections (32
+# unless you set it, 256 at most). The proxy caps each source address at four.
+sockets_per_address = 256
 
 members = [
   # "npub1...",

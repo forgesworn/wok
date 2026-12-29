@@ -22,8 +22,8 @@ open mode.
 | `scripts/check` | The full local gate (what CI runs) |
 
 The pinned toolchain is 1.94.1 (`rust-toolchain.toml`). The event relay tests
-open many sockets and files at once; raise the open-file limit
-(`ulimit -n 10240`) where the default is low.
+and `wokd`'s `connections` test open many sockets and files at once; raise the
+open-file limit (`ulimit -n 10240`) where the default is low.
 
 ## Structure
 
@@ -38,6 +38,7 @@ crates/
                      engine and the policy traits it asks
   wok-ws/
     src/lib.rs     - Door: the WebSocket doors, their budgets, Admission
+    src/place.rs   - who keeps a place in a full door, and who makes way
   wok-backup/      - daemon-only SQLite snapshots and verified offline restore
   wok-bench/       - store-level baselines and remote-relay comparison (not published)
   wok-roomd/       - Unix only; uses wok-store, not wok-ws

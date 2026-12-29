@@ -38,6 +38,13 @@ expects clients to connect directly to the TLS proxy. A forwarding proxy or
 load balancer in front would make its connections share one address. Access
 logging is disabled. Treat error logs as private operational data.
 
+The relay holds 32 connections at once. When they are all taken, a new one
+gets the place of the one that has gone longest without authenticating. For a
+larger group, set `max_connections` in `wokd.toml`, up to 256, and keep
+`sockets_per_address` at least as high. Nginx uses two of its own connections
+for each member's, and allows 512 unless `events` in `nginx.conf` sets
+`worker_connections`, so raise that too for more than about 200.
+
 Reload Nginx after placing renewed certificate files in `tls/` using
 `docker compose exec proxy nginx -s reload`. To stop the stack and retain
 the databases, use `docker compose down`. Before upgrading, keep a private
