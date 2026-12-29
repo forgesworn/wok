@@ -583,6 +583,50 @@ async fn after_a_refused_key_a_member_authenticates_on_the_same_socket() {
 }
 
 #[tokio::test]
+async fn strangers_holding_every_connection_do_not_keep_a_member_out() {
+    let dir = TempDir::new().unwrap();
+    let alice = Keys::generate();
+    let relay = start(dir.path(), &[&alice]).await;
+    let mut strangers = Vec::new();
+    for _ in 0..32 {
+        strangers.push(connect(&relay.url).await.0);
+    }
+
+    let mut socket = member(&relay.url, &alice).await;
+    let stored = publish(&mut socket, &note(&alice, "let in")).await;
+    assert_eq!(stored[2], true, "{stored}");
+
+    // The first stranger made way, told to come back later. No other did.
+    let (frames, code) = until_closed(&mut strangers[0]).await;
+    assert!(frames.is_empty(), "{frames:?}");
+    assert_eq!(code, Some(1013));
+    for stranger in &mut strangers[1..] {
+        send(stranger, json!(["COUNT", "c", {}])).await;
+        assert_eq!(receive(stranger).await[0], "CLOSED", "still served");
+    }
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn members_holding_every_connection_keep_their_places() {
+    let dir = TempDir::new().unwrap();
+    let alice = Keys::generate();
+    let relay = start_with(dir.path(), &[&alice], "max_connections = 2").await;
+    let mut first = member(&relay.url, &alice).await;
+    let mut second = member(&relay.url, &alice).await;
+    match tokio_tungstenite::connect_async(relay.url.as_str()).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), 503);
+        }
+        other => panic!("a third connection was not refused: {other:?}"),
+    }
+    for socket in [&mut first, &mut second] {
+        assert!(query(socket, json!({"kinds": [1]})).await.is_ok());
+    }
+    relay.stop().await;
+}
+
+#[tokio::test]
 async fn a_member_may_store_an_event_signed_by_any_key() {
     // Pinned, not endorsed: the sheltered door keeps events under any outer
     // key (gift wraps need it), and NIP-09 deletion is its author's alone, so

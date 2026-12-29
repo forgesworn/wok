@@ -12,6 +12,15 @@
 - An event whose id, key or signature is too long is refused. It was cut to
   length and accepted. An application that links the crates needs `nostr`
   0.45.12 in its own `Cargo.lock` for this.
+- `wokd`'s connection limit can be changed: `max_connections`, 32 unless set
+  and at most 256.
+- When `wokd` is full, a new connection gets the place of the one that has
+  gone longest without authenticating, which is closed with code 1013.
+  Strangers who connected and said nothing could keep members out. In a
+  container, or behind a proxy on another host, this needs
+  `sockets_per_address` to be at least `max_connections`. Applications that
+  link `wok-ws` keep the old behaviour unless they call
+  `Door::with_unauthenticated_replacement`.
 - Six yanked dependency versions are replaced.
 - `THIRD_PARTY_LICENSES.txt` leaves out version numbers, which `Cargo.lock`
   records.

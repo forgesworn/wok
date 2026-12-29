@@ -2,9 +2,7 @@
 # an unknown field, an empty member list or a malformed key stops it.
 
 # Where to listen. The default is loopback only: put a TLS proxy in front
-# for clients elsewhere. Loopback connections are not capped per address,
-# so behind a local proxy no client is: the 32-connection budget and the
-# AUTH deadline below are what hold strangers back.
+# for clients elsewhere.
 # listen = "127.0.0.1:7447"
 
 # The address clients connect to. Their NIP-42 AUTH must name it, so it is
@@ -23,8 +21,15 @@ members = [
   # "npub1...",
 ]
 
-# Sockets one remote address may hold at once (loopback is not capped; the
-# relay's own budget of 32 connections still holds).
+# Connections the relay holds at once, from 1 to 256. When all are taken, a
+# new one gets the place of the one that has gone longest without
+# authenticating. A connection that has authenticated keeps its place.
+# max_connections = 32
+
+# Sockets one remote address may hold at once. Loopback is not capped. In a
+# container, or behind a proxy on another host, every client may have the same
+# address: set this to at least max_connections, which turns the cap off, or
+# strangers can use up that address's sockets and keep members out.
 # sockets_per_address = 8
 
 # Seconds a connection may stay unauthenticated. Stock clients answer at
@@ -37,6 +42,6 @@ members = [
 # address.
 # relay_information = true
 
-# The runtime's worker threads. Store work runs on threads of its own, and a
-# group's relay holds at most 32 connections, so a few are enough.
+# The runtime's worker threads. Store work runs on threads of its own, so a
+# few are enough.
 # workers = 2
