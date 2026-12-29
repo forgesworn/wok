@@ -37,6 +37,9 @@ use wok_store::relay::{
 };
 use wok_store::{MAX_EXPIRE_EVENTS, Visibility};
 
+mod place;
+use place::{Place, Unauthenticated};
+
 /// The path both routers serve.
 pub const PATH: &str = "/events";
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -166,6 +169,9 @@ pub struct Door {
     relay: Arc<EventRelay>,
     connections: Arc<Semaphore>,
     public_connections: Arc<Semaphore>,
+    /// Set when a full budget replaces connections that have not
+    /// authenticated; see [`Door::with_unauthenticated_replacement`].
+    unauthenticated: Option<Arc<Unauthenticated>>,
     work: Arc<Semaphore>,
     public_work: Arc<Semaphore>,
     reads: Arc<Semaphore>,
@@ -185,6 +191,7 @@ impl Door {
             relay,
             connections: Arc::new(Semaphore::new(CONNECTIONS)),
             public_connections: Arc::new(Semaphore::new(PUBLIC_CONNECTIONS)),
+            unauthenticated: None,
             work: Arc::new(Semaphore::new(WORK_PERMITS)),
             public_work: Arc::new(Semaphore::new(PUBLIC_WORK_PERMITS)),
             reads: Arc::new(Semaphore::new(READ_PERMITS)),
@@ -201,6 +208,27 @@ impl Door {
     pub fn with_connection_limits(mut self, shared: usize, public: usize) -> Self {
         self.connections = Arc::new(Semaphore::new(shared));
         self.public_connections = Arc::new(Semaphore::new(public));
+        self
+    }
+
+    /// When the connection budget is full, give a new sheltered connection
+    /// the place of the one that has gone longest without authenticating,
+    /// instead of refusing the new one with 503. The one that makes way is
+    /// closed with code 1013. A connection that has authenticated keeps its
+    /// place, so a newcomer is refused only when nobody is left to make way.
+    ///
+    /// Without this, strangers who connect and say nothing can hold the whole
+    /// budget until the AUTH deadline, and again as soon as they reconnect.
+    /// With it, they push out a connection that is still authenticating only
+    /// by arriving fast enough to use every place that no authenticated
+    /// connection holds. Limiting how fast connections arrive is for the
+    /// application, or a proxy in front of it.
+    ///
+    /// Public connections, and whatever else takes from
+    /// [`Self::connections`], neither make way nor replace anyone. Off by
+    /// default. Call before any router is built.
+    pub fn with_unauthenticated_replacement(mut self) -> Self {
+        self.unauthenticated = Some(Arc::default());
         self
     }
 
@@ -499,14 +527,25 @@ fn upgrade(state: SocketState, extensions: Option<&Extensions>, ws: WebSocketUpg
     } else {
         None
     };
-    let Ok(permit) = Arc::clone(&state.door.connections).try_acquire_owned() else {
+    let connections = &state.door.connections;
+    let place = match &state.door.unauthenticated {
+        Some(unauthenticated) if state.visibility == Visibility::Sheltered => {
+            unauthenticated.enter(connections)
+        }
+        _ => Arc::clone(connections)
+            .try_acquire_owned()
+            .ok()
+            .map(Place::Kept),
+    };
+    let Some(place) = place else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     ws.read_buffer_size(WS_READ_BUFFER_BYTES)
         .write_buffer_size(WS_WRITE_BUFFER_BYTES)
         .max_message_size(MAX_RELAY_FRAME_BYTES)
         .max_frame_size(MAX_RELAY_FRAME_BYTES)
-        .on_upgrade(move |socket| serve(socket, state, permit, public_permit, admitted))
+        // An upgrade that fails drops this closure, and the place with it.
+        .on_upgrade(move |socket| serve(socket, state, place, public_permit, admitted))
         .into_response()
 }
 
@@ -1244,6 +1283,16 @@ const BUSY: Closing = Closing {
     writable: true,
 };
 
+/// A newcomer took this connection's place before it authenticated; see
+/// [`Door::with_unauthenticated_replacement`]. The place is already in use,
+/// so the socket goes at once.
+const REPLACED: Closing = Closing {
+    code: 1013,
+    reason: "relay full and not authenticated yet; reconnect and try again",
+    settle: false,
+    writable: true,
+};
+
 /// A batch of replies did not reach the peer within [`IO_TIMEOUT`], or the
 /// socket failed. Nothing more is written; see [`Closing::writable`].
 const STALLED: Closing = Closing {
@@ -1366,7 +1415,7 @@ async fn close_connection(socket: &mut WebSocket, closing: Closing, in_flight: &
 async fn serve(
     mut socket: WebSocket,
     state: SocketState,
-    _permit: OwnedSemaphorePermit,
+    mut place: Place,
     _public_permit: Option<OwnedSemaphorePermit>,
     _admitted: Option<Admitted>,
 ) {
@@ -1375,21 +1424,35 @@ async fn serve(
     // Outside `serve_connected`, so a shutdown that drops it still answers
     // what is in flight.
     let mut in_flight = InFlight::new();
+    let replaced = place.replaced();
+    tokio::pin!(replaced);
     // `serve_connected` takes a shutdown between turns; this interrupts a
     // turn that is still running once the grace has passed.
     let closing = tokio::select! {
-        closing = serve_connected(&mut socket, &state, &mut in_flight, between_turns) => closing,
+        closing = serve_connected(&mut socket, &state, &mut place, &mut in_flight, between_turns) => closing,
+        () = &mut replaced => REPLACED,
         _ = async {
             let _ = stopped.wait_for(|stopped| *stopped).await;
             tokio::time::sleep(SHUTDOWN_TURN_GRACE).await;
         } => SHUTDOWN,
     };
-    close_connection(&mut socket, closing, &mut in_flight).await;
+    if closing.settle {
+        // Settling can take seconds. A newcomer may still take the place of a
+        // connection that never authenticated, and the socket must not
+        // outlive it: drop it there and then.
+        tokio::select! {
+            () = close_connection(&mut socket, closing, &mut in_flight) => {}
+            () = replaced => {}
+        }
+    } else {
+        close_connection(&mut socket, closing, &mut in_flight).await;
+    }
 }
 
 async fn serve_connected(
     socket: &mut WebSocket,
     state: &SocketState,
+    place: &mut Place,
     in_flight: &mut InFlight,
     mut stopped: tokio::sync::watch::Receiver<bool>,
 ) -> Closing {
@@ -1606,6 +1669,12 @@ async fn serve_connected(
             return BUSY;
         };
         session = next;
+        // This turn authenticated the connection, so its place is safe from
+        // now on. Before the replies go out: one that has just lost its place
+        // is never told that it is in.
+        if !authenticated && session.is_authenticated() && !place.keep() {
+            return REPLACED;
+        }
         if live.is_some() && !session.has_subscriptions() {
             live = None;
         }
@@ -2124,6 +2193,304 @@ mod tests {
         task.abort();
     }
 
+    /// Admits every connection.
+    struct Anyone;
+
+    impl Admission for Anyone {
+        fn admit(&self, _extensions: &Extensions) -> Result<Admitted, StatusCode> {
+            Ok(Admitted::holding(()))
+        }
+    }
+
+    /// A sheltered door over `admission`, on loopback.
+    async fn listen_with(
+        routes: &Door,
+        admission: Arc<dyn Admission>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}{PATH}", listener.local_addr().unwrap());
+        let app = routes.sheltered_router(url.parse().unwrap(), admission);
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (url, task)
+    }
+
+    /// The frames `socket` receives before the server's Close, and its code
+    /// and reason.
+    async fn until_close_frame(socket: &mut Socket) -> (Vec<Value>, u16, String) {
+        let mut frames = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(ClientMessage::Close(Some(frame)))) => {
+                        return (frames, frame.code.into(), frame.reason.to_string());
+                    }
+                    Some(Ok(ClientMessage::Text(text))) => {
+                        frames.push(serde_json::from_str(&text).unwrap());
+                    }
+                    Some(Ok(_)) => {}
+                    other => panic!("the connection ended with no Close frame: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the server closes the connection")
+    }
+
+    /// Whether the connection still answers a request.
+    async fn still_answers(socket: &mut Socket) -> bool {
+        send_frame(socket, json!(["COUNT", "still", {}])).await;
+        receive(socket).await[0] == "COUNT"
+    }
+
+    #[tokio::test]
+    async fn a_full_door_replaces_the_oldest_connection_that_has_not_authenticated() {
+        let tmp = TempDir::new().unwrap();
+        let key = Keys::generate();
+        let routes = routes(&tmp, &key)
+            .with_connection_limits(3, 3)
+            .with_unauthenticated_replacement();
+        let (url, task) = listen_with(&routes, Arc::new(Anyone)).await;
+        // The oldest of all, but it has authenticated.
+        let mut member = connect(&url, Some(&key)).await;
+        let mut first = connect(&url, None).await;
+        let mut second = connect(&url, None).await;
+        assert_eq!(routes.connections.available_permits(), 0);
+
+        let mut third = connect(&url, Some(&key)).await;
+        let (_, code, reason) = until_close_frame(&mut first).await;
+        assert_eq!(code, 1013, "{reason}");
+        assert_eq!(reason, REPLACED.reason);
+
+        let mut fourth = connect(&url, Some(&key)).await;
+        assert_eq!(until_close_frame(&mut second).await.1, 1013);
+
+        // Authenticated connections hold every place now, and keep them.
+        assert_eq!(
+            refusal_status(connect_async(&url).await),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        for socket in [&mut member, &mut third, &mut fourth] {
+            assert!(still_answers(socket).await);
+        }
+        drop((member, third, fourth));
+        wait_until("every place to come back", || {
+            routes.connections.available_permits() == 3
+        })
+        .await;
+        routes.shutdown();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_full_door_refuses_a_newcomer_unless_told_to_replace() {
+        let tmp = TempDir::new().unwrap();
+        let key = Keys::generate();
+        let routes = routes(&tmp, &key).with_connection_limits(1, 1);
+        let (url, task) = listen_with(&routes, Arc::new(Anyone)).await;
+        let mut only = connect(&url, None).await;
+        assert_eq!(
+            refusal_status(connect_async(&url).await),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        send_frame(&mut only, json!(["COUNT", "early", {}])).await;
+        assert_eq!(receive(&mut only).await[0], "CLOSED", "it is still served");
+        routes.shutdown();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn public_connections_neither_make_way_nor_replace_anyone() {
+        let tmp = TempDir::new().unwrap();
+        let key = Keys::generate();
+        let routes = routes(&tmp, &key)
+            .with_connection_limits(2, 2)
+            .with_unauthenticated_replacement();
+        let (public_url, public_task) = listen(&routes, Visibility::Public).await;
+        let (url, task) = listen_with(&routes, Arc::new(Anyone)).await;
+        let mut reader = connect(&public_url, None).await;
+        let mut waiting = connect(&url, None).await;
+        assert_eq!(
+            refusal_status(connect_async(&public_url).await),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a public newcomer replaces nobody"
+        );
+
+        let _newcomer = connect(&url, Some(&key)).await;
+        assert_eq!(until_close_frame(&mut waiting).await.1, 1013);
+        assert!(still_answers(&mut reader).await);
+        assert_eq!(
+            refusal_status(connect_async(&url).await),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the public reader has not authenticated, and does not make way"
+        );
+        routes.shutdown();
+        public_task.abort();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_closing_connection_drops_its_socket_when_it_makes_way() {
+        let tmp = TempDir::new().unwrap();
+        let key = Keys::generate();
+        let routes = routes(&tmp, &key)
+            .with_connection_limits(1, 1)
+            .with_unauthenticated_replacement();
+        let slots = Arc::new(Semaphore::new(2));
+        let (url, task) = listen_with(&routes, Arc::new(OneAtATime(Arc::clone(&slots)))).await;
+        let mut closing = connect(&url, None).await;
+        let began = std::time::Instant::now();
+        closing
+            .send(ClientMessage::Binary(vec![0].into()))
+            .await
+            .unwrap();
+        assert_eq!(receive(&mut closing).await[0], "NOTICE");
+        // The server is now waiting up to CLOSE_GRACE for this client's own
+        // Close, which it does not send: it reads nothing more.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(slots.available_permits(), 1);
+
+        let _newcomer = connect(&url, None).await;
+        wait_until("the closing connection to end", || {
+            slots.available_permits() == 1
+        })
+        .await;
+        assert!(
+            began.elapsed() < CLOSE_GRACE,
+            "its place was taken, but its socket stayed for {:?}",
+            began.elapsed()
+        );
+        routes.shutdown();
+        task.abort();
+    }
+
+    /// Admits a connection only once its client has gone.
+    struct OnceGone {
+        asked: std::sync::mpsc::Sender<()>,
+        gone: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Admission for OnceGone {
+        fn admit(&self, _extensions: &Extensions) -> Result<Admitted, StatusCode> {
+            self.asked.send(()).unwrap();
+            let gone = self.gone.lock().unwrap();
+            gone.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(Admitted::holding(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_that_vanish_while_upgrading_leave_no_place_taken() {
+        use std::io::Write as _;
+        let tmp = TempDir::new().unwrap();
+        let key = Keys::generate();
+        let routes = routes(&tmp, &key)
+            .with_connection_limits(2, 2)
+            .with_unauthenticated_replacement();
+        let (asked, was_asked) = std::sync::mpsc::channel();
+        let (leaves, gone) = std::sync::mpsc::channel();
+        let gone = std::sync::Mutex::new(gone);
+        let (url, task) = listen_with(&routes, Arc::new(OnceGone { asked, gone })).await;
+        // On a thread of its own: the admission holds up the test's runtime.
+        tokio::task::spawn_blocking(move || {
+            let address = url
+                .strip_prefix("ws://")
+                .and_then(|rest| rest.strip_suffix(PATH))
+                .unwrap();
+            for _ in 0..20 {
+                let mut client = std::net::TcpStream::connect(address).unwrap();
+                write!(
+                    client,
+                    "GET {PATH} HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\n\
+                     Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                )
+                .unwrap();
+                was_asked.recv_timeout(Duration::from_secs(5)).unwrap();
+                drop(client);
+                leaves.send(()).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        wait_until("both places to come back", || {
+            routes.connections.available_permits() == 2
+        })
+        .await;
+        routes.shutdown();
+        task.abort();
+    }
+
+    /// Owns `key`, but answers only once the test opens the gate.
+    struct GatedOwner {
+        key: PublicKey,
+        asked: std::sync::atomic::AtomicBool,
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl KeeperAccess for GatedOwner {
+        fn owns(&self, key: &PublicKey) -> bool {
+            self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+            let (open, _) = self
+                .opened
+                .wait_timeout_while(self.open.lock().unwrap(), Duration::from_secs(5), |open| {
+                    !*open
+                })
+                .unwrap();
+            assert!(*open, "the test never opened the gate");
+            *key == self.key
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_replaced_while_its_auth_is_checked_is_not_told_it_is_in() {
+        let tmp = TempDir::new().unwrap();
+        let key = Keys::generate();
+        let owner = Arc::new(GatedOwner {
+            key: key.public_key(),
+            asked: false.into(),
+            open: false.into(),
+            opened: std::sync::Condvar::new(),
+        });
+        let store = Arc::new(
+            SqliteEventStore::open(&tmp.path().join("events.sqlite"), 10_000_000).unwrap(),
+        );
+        let routes = Door::new(Arc::new(EventRelay::new(store, Arc::clone(&owner) as _)))
+            .with_connection_limits(1, 1)
+            .with_unauthenticated_replacement();
+        let (url, task) = listen_with(&routes, Arc::new(Anyone)).await;
+
+        let (mut slow, _) = connect_async(&url).await.unwrap();
+        let challenge = receive(&mut slow).await[1].as_str().unwrap().to_owned();
+        let auth = event(
+            &key,
+            22242,
+            now(),
+            "",
+            vec![
+                vec!["relay".into(), url.clone()],
+                vec!["challenge".into(), challenge],
+            ],
+        );
+        send_frame(&mut slow, json!(["AUTH", auth])).await;
+        wait_until("the owner to be asked", || {
+            owner.asked.load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+
+        let _newcomer = connect(&url, None).await;
+        *owner.open.lock().unwrap() = true;
+        owner.opened.notify_all();
+        let (frames, code, _) = until_close_frame(&mut slow).await;
+        assert_eq!(code, 1013);
+        assert!(frames.is_empty(), "{frames:?}");
+        assert_eq!(routes.connections.available_permits(), 0);
+        routes.shutdown();
+        task.abort();
+    }
+
     #[tokio::test]
     async fn a_batch_is_fed_and_flushed_once_and_arrives_whole_and_in_order() {
         let (mut server, mut client) = piped_socket(64 * 1024, 64 * 1024).await;
@@ -2250,7 +2617,7 @@ mod tests {
         );
         // A stalled connection is closed with no write at all.
         const { assert!(!STALLED.writable && !STALLED.settle) };
-        for closing in [NORMAL, SHUTDOWN, POLICY, DEADLINE, LAGGED, BUSY] {
+        for closing in [NORMAL, SHUTDOWN, POLICY, DEADLINE, LAGGED, BUSY, REPLACED] {
             assert!(closing.writable);
         }
     }
