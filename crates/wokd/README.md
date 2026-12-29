@@ -233,9 +233,15 @@ event, though, so this does not limit what each member sends:
 A refused event is answered `restricted:` and the limit it met. A keeper at
 the limit makes room by deleting events of their own, though the record of a
 deletion counts too. A guest cannot delete, so its events count until they
-expire or you remove them. After the relay starts, a key's first event waits
-while what that key has stored is added up, and so do other events that arrive
-meanwhile. That is brief unless the key has stored a great deal on a slow disk.
+expire or you remove them.
+
+Setting the limit removes nothing. A key already over it cannot add to what it
+has stored until enough of that is gone, and in a store that is already nearly
+full, the eighth is left only once that much is free.
+
+After the relay starts, a key's first event waits while what that key has
+stored is added up, and so do other events that arrive meanwhile. That is brief
+unless the key has stored a great deal, or the disk is slow.
 
 The relay runs on 2 worker threads (`workers`) rather than one per core,
 with its store's work on threads of its own. Signature checks and each
