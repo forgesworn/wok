@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.11.0 - 2026-12-29
+
+The store stays on schema 6, as in 0.10.0. To go back to 0.10.0, take
+`max_connections` out of `wokd.toml` first: 0.10.0 refuses a setting it does
+not know. Coming from 0.9.x, read the 0.10.0 notes below before upgrading.
 
 - The image's `latest` tag is the newest release. It was `main`, so pulling
   it could upgrade a store, which cannot be undone, with unreleased code.
@@ -13,7 +17,8 @@
   length and accepted. An application that links the crates needs `nostr`
   0.45.12 in its own `Cargo.lock` for this.
 - `wokd`'s connection limit can be changed: `max_connections`, 32 unless set
-  and at most 256.
+  and at most 256. Rust code that builds a `wokd::Config` literal must add
+  the field; `wokd::MAX_CONNECTIONS` keeps the old limit.
 - When `wokd` is full, a new connection gets the place of the one that has
   gone longest without authenticating, which is closed with code 1013.
   Strangers who connected and said nothing could keep members out. In a
