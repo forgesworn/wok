@@ -10,7 +10,8 @@
 - The Compose deployment has a health check for `wokd`. It needs version
   0.8.4 or later.
 - An event whose id, key or signature is too long is refused. It was cut to
-  length and accepted.
+  length and accepted. An application that links the crates needs `nostr`
+  0.45.12 in its own `Cargo.lock` for this.
 - Six yanked dependency versions are replaced.
 - `THIRD_PARTY_LICENSES.txt` leaves out version numbers, which `Cargo.lock`
   records.
