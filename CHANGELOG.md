@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+The store stays on schema 6. To go back to 0.11.0, take `max_member_bytes`
+out of `wokd.toml` first: 0.11.0 refuses a setting it does not know.
+
+- `wokd` can keep one member from filling the store: `max_member_bytes`, off
+  unless set. It limits what each keeper and each guest's device has signed,
+  and keeps part of the store for events that keepers sign and send
+  themselves. A keeper can still fill the rest with events signed by other
+  keys: see "Limits" in `wokd`'s README. Rust code that builds a
+  `wokd::Config` literal must add the field.
+- `wok-store` has the same limits for an application's relay
+  (`EventRelay::with_storage_limits`) and for single writes
+  (`PreparedPut::set_author_ceiling` and `set_held_back`). `EventStoreError`
+  has two new variants, `AuthorFull` and `HeldBack`, which a `match` that
+  names every variant must add.
+
 ## 0.11.0 - 2026-12-29
 
 The store stays on schema 6, as in 0.10.0. To go back to 0.10.0, take

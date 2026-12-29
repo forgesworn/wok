@@ -92,8 +92,12 @@ async fn start_at_with(
     url: String,
     extra: &str,
 ) -> Running {
-    let text = config_text(dir, members, &url, extra);
-    let config = Config::from_toml(&text).expect("a valid configuration");
+    start_text(&config_text(dir, members, &url, extra), listener, url).await
+}
+
+/// Start a relay from a configuration file's text.
+async fn start_text(text: &str, listener: TcpListener, url: String) -> Running {
+    let config = Config::from_toml(text).expect("a valid configuration");
     let (stop, stopped) = oneshot::channel();
     let (reload, reloads) = mpsc::channel(1);
     let task = tokio::spawn(serve(config.clone(), listener, reloads, async move {
@@ -652,6 +656,78 @@ async fn a_member_may_store_an_event_signed_by_any_key() {
         .unwrap();
     assert_eq!(found.len(), 1);
     drop(socket);
+    server.stop().await;
+}
+
+/// Alice uses all the room she can, her own and what other keys share, and
+/// Bob's own events are still stored.
+#[tokio::test]
+async fn a_member_who_fills_all_they_can_leaves_room_for_the_others() {
+    const KEY_FULL: &str =
+        "restricted: this key's storage limit is reached; existing events retained";
+    const SHARED_FULL: &str =
+        "restricted: the storage for guests and other keys is full; existing events retained";
+    let dir = TempDir::new().unwrap();
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let start = || async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}{PATH}", listener.local_addr().unwrap());
+        let extra = "max_member_bytes = 1048576";
+        let text = config_text(dir.path(), &[&alice, &bob], &url, extra)
+            .replace("max_store_bytes = 67108864", "max_store_bytes = 8388608");
+        start_text(&text, listener, url).await
+    };
+    let large = |keys: &Keys, n: usize| note(keys, &format!("{n}{}", "x".repeat(200_000)));
+    let refused = |reply: Value, reason: &str| {
+        assert_eq!(reply[2], false, "{reply}");
+        assert_eq!(reply[3], reason);
+    };
+
+    let server = start().await;
+    let mut socket = member(&server.url, &alice).await;
+    let first = large(&alice, 0);
+    assert_eq!(publish(&mut socket, &first).await[2], true);
+    for n in 1..5 {
+        assert_eq!(publish(&mut socket, &large(&alice, n)).await[2], true);
+    }
+    refused(publish(&mut socket, &large(&alice, 5)).await, KEY_FULL);
+    let mut others = 0;
+    let last = loop {
+        let reply = publish(&mut socket, &large(&Keys::generate(), others)).await;
+        if reply[2] == false {
+            break reply;
+        }
+        others += 1;
+        assert!(others < 40, "nothing refuses other keys' events");
+    };
+    refused(last, SHARED_FULL);
+    assert!(
+        others > 20,
+        "only {others} events signed by other keys fitted"
+    );
+    drop(socket);
+    server.stop().await;
+
+    // What Alice has stored is counted again after a restart.
+    let server = start().await;
+    let mut socket = member(&server.url, &alice).await;
+    refused(publish(&mut socket, &large(&alice, 6)).await, KEY_FULL);
+
+    let mut bobs = member(&server.url, &bob).await;
+    for n in 0..5 {
+        assert_eq!(publish(&mut bobs, &large(&bob, n)).await[2], true);
+    }
+    refused(publish(&mut bobs, &large(&bob, 5)).await, KEY_FULL);
+    let foreign = note(&Keys::generate(), "short");
+    refused(publish(&mut bobs, &foreign).await, SHARED_FULL);
+
+    // Deleting an event of her own makes room for another.
+    let deletion = EventBuilder::new(Kind::EventDeletion, "")
+        .tag(Tag::event(first.id))
+        .finalize(&alice)
+        .unwrap();
+    assert_eq!(publish(&mut socket, &deletion).await[2], true);
+    assert_eq!(publish(&mut socket, &large(&alice, 7)).await[2], true);
     server.stop().await;
 }
 
