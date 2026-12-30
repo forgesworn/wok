@@ -32,6 +32,7 @@ crates/
   wok-store/
     src/lib.rs     - crate docs and re-exports
     src/store.rs   - EventStore, SqliteEventStore, schema and migration
+    src/store/authors.rs - what each limited author is charged, in memory
     src/writer.rs  - EventWriter: one writer thread, group commit
     src/live.rs    - LiveFanout: byte-bounded live delivery
     src/relay.rs   - EventRelay, RelaySession: the NIP-01/42/45/77 session
@@ -87,6 +88,11 @@ crates/
   that can change any number of pages (a deletion, an expiry sweep, a
   removal, a purge, the replacement of a version with many tags) must keep
   SQLite's default journal, which moves to a temporary file as it grows.
+- The totals author ceilings are checked against (`store/authors.rs`) are in
+  memory only, beside the writer connection. `run_batch` and `expire` move
+  them with what they commit. Any other write that adds or deletes charged
+  rows must drop them (`totals.forget()`), or an author is judged by a stale
+  total.
 - The store's connections plan from the statement alone (`stable_plans`), so
   SQLite never sees a bound value when it chooses a plan: not a `LIMIT ?`,
   not a partition key. Steer a plan with the statement's shape or

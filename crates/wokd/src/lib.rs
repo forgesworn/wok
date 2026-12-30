@@ -33,7 +33,7 @@ use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, watch};
 use url::Url;
-use wok_store::relay::{AuthorityEvents, EventRelay, GuestAuthority, KeeperAccess};
+use wok_store::relay::{AuthorityEvents, EventRelay, GuestAuthority, KeeperAccess, StorageLimits};
 use wok_store::{SqliteEventStore, StoreOptions, Visibility};
 use wok_ws::{Admission, Admitted, Door, PATH, Timings};
 
@@ -47,6 +47,10 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:7447";
 /// connecting and saying nothing, but members who hold every connection keep
 /// the next member out.
 pub const MAX_CONNECTIONS: usize = 32;
+
+/// The least `max_member_bytes` may be: enough for any one event, and for a
+/// request to delete it.
+pub const MIN_MEMBER_BYTES: u64 = 1_048_576;
 
 /// Sockets one connecting address may hold at once, unless the
 /// configuration says otherwise. Behind a proxy every client shares the
@@ -276,6 +280,7 @@ struct File {
     url: String,
     data_dir: PathBuf,
     max_store_bytes: u64,
+    max_member_bytes: Option<u64>,
     min_free_bytes: u64,
     members: Vec<String>,
     max_connections: Option<usize>,
@@ -296,6 +301,12 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// The store's size limit, in bytes.
     pub max_store_bytes: u64,
+    /// The most that events signed by one keeper, or by one guest's device,
+    /// may take up, in bytes: from [`MIN_MEMBER_BYTES`] to a quarter of
+    /// `max_store_bytes`. While it is set, only events that a keeper both
+    /// signs and sends may use the last part of the store, which is this and
+    /// an eighth of `max_store_bytes`. `None` limits nobody.
+    pub max_member_bytes: Option<u64>,
     /// Free disk space the store leaves, in bytes.
     pub min_free_bytes: u64,
     /// The group's public keys.
@@ -337,6 +348,8 @@ pub enum ConfigError {
     SocketsPerAddress,
     #[error("max_store_bytes must be more than 0")]
     MaxStoreBytes,
+    #[error("max_member_bytes must be from {MIN_MEMBER_BYTES} to a quarter of max_store_bytes")]
+    MaxMemberBytes,
     #[error("auth_deadline_secs must be from 1 to 300")]
     AuthDeadline,
     #[error("workers must be at least 1")]
@@ -411,6 +424,12 @@ impl Config {
         if file.max_store_bytes == 0 {
             return Err(ConfigError::MaxStoreBytes);
         }
+        if file
+            .max_member_bytes
+            .is_some_and(|limit| !(MIN_MEMBER_BYTES..=file.max_store_bytes / 4).contains(&limit))
+        {
+            return Err(ConfigError::MaxMemberBytes);
+        }
         let auth_deadline_secs = file.auth_deadline_secs.unwrap_or(AUTH_DEADLINE_SECS);
         if !(1..=300).contains(&auth_deadline_secs) {
             return Err(ConfigError::AuthDeadline);
@@ -424,6 +443,7 @@ impl Config {
             url,
             data_dir: file.data_dir,
             max_store_bytes: file.max_store_bytes,
+            max_member_bytes: file.max_member_bytes,
             min_free_bytes: file.min_free_bytes,
             members,
             max_connections,
@@ -431,6 +451,16 @@ impl Config {
             auth_deadline: Duration::from_secs(auth_deadline_secs),
             relay_information: file.relay_information.unwrap_or(RELAY_INFORMATION),
             workers,
+        })
+    }
+
+    /// The limits [`Self::max_member_bytes`] asks for. What is held back is a
+    /// member's own allowance and an eighth of the store, so whatever one
+    /// member signs and sends, the others are left that eighth.
+    fn storage_limits(&self) -> Option<StorageLimits> {
+        self.max_member_bytes.map(|author_bytes| StorageLimits {
+            author_bytes,
+            held_back_bytes: author_bytes.saturating_add(self.max_store_bytes / 8),
         })
     }
 
@@ -489,6 +519,10 @@ pub fn reload(running: &Config, members: &Members, next: Config) -> Reloaded {
     differs(
         "max_store_bytes",
         running.max_store_bytes != next.max_store_bytes,
+    );
+    differs(
+        "max_member_bytes",
+        running.max_member_bytes != next.max_member_bytes,
     );
     differs(
         "min_free_bytes",
@@ -584,16 +618,18 @@ pub async fn serve(
     // A non-member's refused AUTH is final, and so is one that names another
     // relay URL than `url`: a stock client would otherwise be sent a fresh
     // challenge and sign it, over and over.
-    let relay = Arc::new(
-        EventRelay::new(
-            Arc::new(store),
-            Arc::clone(&members) as Arc<dyn KeeperAccess>,
-        )
-        .with_guest_authority(Arc::clone(&authority) as Arc<dyn GuestAuthority>)
-        .with_authority_events(authority as Arc<dyn AuthorityEvents>)
-        .with_final_access_refusal()
-        .with_final_url_refusal(),
-    );
+    let mut relay = EventRelay::new(
+        Arc::new(store),
+        Arc::clone(&members) as Arc<dyn KeeperAccess>,
+    )
+    .with_guest_authority(Arc::clone(&authority) as Arc<dyn GuestAuthority>)
+    .with_authority_events(authority as Arc<dyn AuthorityEvents>)
+    .with_final_access_refusal()
+    .with_final_url_refusal();
+    if let Some(limits) = config.storage_limits() {
+        relay = relay.with_storage_limits(limits);
+    }
+    let relay = Arc::new(relay);
     let defaults = Timings::default();
     let door = Door::with_timings(
         Arc::clone(&relay),
@@ -897,6 +933,38 @@ mod tests {
     }
 
     #[test]
+    fn a_members_storage_limit_is_optional_and_at_most_a_quarter_of_the_store() {
+        let alice = Keys::generate();
+        let with = |max_store_bytes: u64, extra: &str| {
+            let text = file(&format!("\"{}\"", npub(&alice)), extra).replace(
+                "max_store_bytes = 1000000",
+                &format!("max_store_bytes = {max_store_bytes}"),
+            );
+            Config::from_toml(&text)
+        };
+        let config = with(8 << 20, "").unwrap();
+        assert_eq!(config.max_member_bytes, None);
+        assert_eq!(config.storage_limits(), None);
+        for limit in [MIN_MEMBER_BYTES, 2 << 20] {
+            let config = with(8 << 20, &format!("max_member_bytes = {limit}")).unwrap();
+            assert_eq!(config.max_member_bytes, Some(limit));
+            assert_eq!(
+                config.storage_limits(),
+                Some(StorageLimits {
+                    author_bytes: limit,
+                    held_back_bytes: limit + (1 << 20),
+                })
+            );
+        }
+        for limit in [0, MIN_MEMBER_BYTES - 1, (2 << 20) + 1] {
+            let error = with(8 << 20, &format!("max_member_bytes = {limit}")).unwrap_err();
+            assert_eq!(error, ConfigError::MaxMemberBytes);
+        }
+        let error = with((4 << 20) - 1, "max_member_bytes = 1048576").unwrap_err();
+        assert_eq!(error, ConfigError::MaxMemberBytes, "too small a store");
+    }
+
+    #[test]
     fn the_connection_limit_is_from_1_to_256() {
         let alice = Keys::generate();
         let members = format!("\"{}\"", npub(&alice));
@@ -1117,14 +1185,15 @@ mod tests {
         let changed = file(
             &format!("\"{}\"", npub(&bob)),
             "listen = \"127.0.0.1:7448\"\nmax_connections = 64\nsockets_per_address = 2\n\
-             auth_deadline_secs = 30\nrelay_information = false\nworkers = 3",
+             auth_deadline_secs = 30\nrelay_information = false\nworkers = 3\n\
+             max_member_bytes = 1048576",
         )
         .replace(
             "ws://relay.example:7447/events",
             "wss://relay.example/events",
         )
         .replace("/tmp/wokd", "/tmp/elsewhere")
-        .replace("max_store_bytes = 1000000", "max_store_bytes = 2000000")
+        .replace("max_store_bytes = 1000000", "max_store_bytes = 8388608")
         .replace("min_free_bytes = 0", "min_free_bytes = 1");
         let done = reload(&running, &members, Config::from_toml(&changed).unwrap());
         assert_eq!(
@@ -1134,6 +1203,7 @@ mod tests {
                 "url",
                 "data_dir",
                 "max_store_bytes",
+                "max_member_bytes",
                 "min_free_bytes",
                 "max_connections",
                 "sockets_per_address",

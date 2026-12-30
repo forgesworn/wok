@@ -209,6 +209,40 @@ With less, strangers can use up that address's sockets and keep members out.
 Each connection takes an open file and some memory, so check the open-file
 limit (`ulimit -n`) before raising `max_connections` far.
 
+`max_store_bytes` limits the whole store, and one member can fill it for
+everyone unless you also set `max_member_bytes`. With that set:
+
+- Events signed by any one keeper, or by any one guest's device, take up at
+  most that many bytes. It can be from 1048576 (1 MiB), enough for any one
+  event, to a quarter of `max_store_bytes`.
+- Only events that a keeper both signs and sends may use the last part of the
+  store, which is `max_member_bytes` and an eighth of `max_store_bytes`
+  together. Everything else shares what comes before it: guests' events, and
+  whatever a keeper sends that another key signed, gift wraps included.
+
+So whatever one member sends, an eighth of the store is left for events the
+other keepers sign and send themselves. The store does not record who sent an
+event, though, so this does not limit what each member sends:
+
+- One keeper can still fill the shared part with events signed by other keys.
+  Then nobody can store a gift wrap and no guest can write, until some of
+  those events expire or you remove them.
+- A keeper can use up another's allowance by sending copies of events the
+  other signed. Whoever signed them can delete them.
+
+A refused event is answered `restricted:` and the limit it met. A keeper at
+the limit makes room by deleting events of their own, though the record of a
+deletion counts too. A guest cannot delete, so its events count until they
+expire or you remove them.
+
+Setting the limit removes nothing. A key already over it cannot add to what it
+has stored until enough of that is gone, and in a store that is already nearly
+full, the eighth is left only once that much is free.
+
+After the relay starts, a key's first event waits while what that key has
+stored is added up, and so do other events that arrive meanwhile. That is brief
+unless the key has stored a great deal, or the disk is slow.
+
 The relay runs on 2 worker threads (`workers`) rather than one per core,
 with its store's work on threads of its own. Signature checks and each
 connection's store steps share a pool of at most 8 more, however many frames
