@@ -49,6 +49,7 @@ crates/
   wokd/
     src/lib.rs     - Config, Members, PerAddress, run/serve, reload, remove
     src/authority.rs - persistent signed room grants and guest scopes
+    src/status.rs  - what `wokd status` shows, and the socket it asks on
     src/main.rs    - the wokd command line and its SIGHUP reload
     README.md      - what an operator runs and owes
 ```

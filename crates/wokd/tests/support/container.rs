@@ -81,15 +81,16 @@ impl Deployment {
         self::command(&command)
     }
 
-    /// Run `wokd probe` inside the running relay's container, as its health
-    /// check does: the image has no shell, so this is the binary itself.
-    fn probe(&self) -> Output {
-        let name = self.containers.last().unwrap();
+    /// Run `wokd <name>` on the relay's configuration inside its running
+    /// container, as the health check runs `probe`: the image has no shell,
+    /// so this is the binary itself.
+    fn exec(&self, name: &str) -> Output {
+        let container = self.containers.last().unwrap();
         command(&[
             "exec",
-            name,
+            container,
             "/usr/local/bin/wokd",
-            "probe",
+            name,
             "--config",
             "/etc/wokd/wokd.toml",
         ])
@@ -237,8 +238,17 @@ async fn packaged_relay_preserves_member_events() {
 
     let url = deploy.start(&image);
     let mut socket = member(&url, &keeper).await;
-    let probe = deploy.probe();
+    let probe = deploy.exec("probe");
     assert!(probe.status.success(), "the health check passes: {probe:?}");
+    let check = deploy.exec("check");
+    assert!(check.status.success(), "the file is valid: {check:?}");
+    let status = deploy.exec("status");
+    assert!(status.status.success(), "the relay answers: {status:?}");
+    let status = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        status.contains("\nmembers: 1\nconnections: 1 of "),
+        "{status}"
+    );
     // The new container has the same data volume and no writes from this client.
     assert_eq!(query(&mut socket, filter.clone()).await.unwrap(), [stored]);
     let reply = publish(&mut socket, &active).await;

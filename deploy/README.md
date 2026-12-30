@@ -45,6 +45,25 @@ larger group, set `max_connections` in `wokd.toml`, up to 256, and keep
 for each member's, and allows 512 unless `events` in `nginx.conf` sets
 `worker_connections`, so raise that too for more than about 200.
 
+To change the members, edit `wokd.toml`, check it, restart the relay, and ask
+it how many members it now has:
+
+```sh
+docker compose run --rm --no-deps wokd check --config /etc/wokd/wokd.toml
+docker compose restart wokd
+docker compose exec wokd /usr/local/bin/wokd status --data /data
+```
+
+The restart disconnects everyone for a moment. Do not use `docker compose kill`
+or `docker kill` to send SIGHUP instead:
+
+- Docker takes any signal you send that way as you stopping the container. If
+  the relay later fails, Docker leaves it down until you start it again.
+- Many editors save a new file in place of the old one. The running container
+  does not see the new file, so a member you removed would still be one.
+
+`wokd check` and `wokd status` are not in version 0.12.0 or earlier.
+
 Reload Nginx after placing renewed certificate files in `tls/` using
 `docker compose exec proxy nginx -s reload`. To stop the stack and retain
 the databases, use `docker compose down`. Before upgrading, keep a private

@@ -96,7 +96,7 @@ async fn members_on_every_connection_survive_a_reload_and_receive_a_publish() {
     // Every open connection has its key checked again after a reload that
     // changes the members. The last connection is Bob's, once he is one.
     let next = config(dir.path(), &url, &[&alice, &bob]);
-    reload.send(next).await.unwrap();
+    reload.send(Ok(next)).await.unwrap();
     let mut writer = timeout(Duration::from_secs(10), async {
         loop {
             if let Some(socket) = sign_in(&url, &bob).await {

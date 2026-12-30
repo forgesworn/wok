@@ -50,6 +50,13 @@ malformed key stops it, and no error repeats a key. Members are listed as `npub`
 keys only. If you paste an `nsec` by mistake, `wokd` refuses it: treat that
 secret key as exposed.
 
+`wokd check --config wokd.toml` makes the same checks without starting a
+relay, and exits 0 if the file passes and 2 if it does not. It reads the file
+and nothing else, so it cannot tell you whether the data directory can be
+used, whether `listen` is free or whether `url` is the address clients reach.
+`wokd --version` prints the version. These two and `wokd status`, below, are
+not in version 0.12.0 or earlier.
+
 `wokd` serves plain `ws://`. For clients on other machines, put a TLS proxy
 in front and set `url` to the `wss://` address clients use; their AUTH must
 name it, and its path must be `/events`. The proxy, its certificates and its
@@ -102,6 +109,44 @@ healthcheck:
   test: ["CMD", "/usr/local/bin/wokd", "probe", "--config", "/etc/wokd/wokd.toml"]
 ```
 
+## Asking a running relay
+
+```
+$ wokd status --config wokd.toml
+wokd <version>, running for 3 d 4 h
+members: 12
+connections: 5 of 32
+store: 734003200 of 1073741824 bytes (68%)
+disk: 52428800000 bytes free; the store leaves at least 268435456
+AUTH attempts naming another URL: 0
+last reload: 2 min 5 s ago, applied: members added 1, removed 2
+changed, but only a restart applies it: relay_information
+```
+
+`connections` includes those that have not authenticated. `store` is the
+relay's own count towards `max_store_bytes`, not the size of its files. AUTH
+attempts naming another URL are refused, so if that count grows while members
+cannot get in, compare `url` with the address they use. The last line is there
+only while the file the relay last took has settings that are waiting for a
+restart.
+
+- Run it as the user the relay runs as. It asks over a socket, `wokd.sock`,
+  which the relay makes in the data directory for that user alone. The relay
+  reads nothing from it.
+- It exits 0 if the relay answered, 1 if not, and 2 for a wrong command line
+  or a file that does not give the data directory. The text is for people and
+  can change between versions, so a script should go by the exit status.
+- It takes only `data_dir` from the file, so it works while the file is one
+  the relay has refused. It looks for a relative `data_dir` from the directory
+  you run it in, not the one the relay was started in.
+- If the file is not even TOML, or no longer names the running relay's data
+  directory, name the directory yourself: `wokd status --data <data directory>`.
+- A relay that cannot make the socket says so in its log and serves its
+  members all the same. The data directory's path may be too long for one
+  (the limit is about 100 characters), for instance.
+
+Windows has no such socket, so there `wokd status` only says so.
+
 ## Changing the members
 
 Edit `members` and send `wokd` SIGHUP (`kill -HUP <pid>`; under systemd,
@@ -121,13 +166,24 @@ new list without a restart:
 - Members on both lists are not disturbed.
 - A file that cannot be read or does not pass the checks changes nothing.
   The error is logged, without repeating a key.
-
-SIGHUP gives no answer of its own, so check the log after a reload,
-especially after removing someone: `membership changed`, with the counts
-added and removed, means the new list is in force; `reload refused` means
-the old one still is.
 - Every other setting takes a restart. A reload that changes one says so in
   the log and goes on as before.
+
+SIGHUP gives no answer of its own, so run `wokd status` after a reload,
+especially after removing someone, and read its `last reload` line:
+
+- `applied`, with the members you added and removed: the new list is in force.
+- `applied: members unchanged`: the file the relay read has the list it
+  already had.
+- `refused`: the old list is still in force. The line says why.
+- An earlier reload: the relay had not finished this one, so ask again.
+
+The log says the same: `membership changed` or `reload refused`.
+
+In a container, restart the relay instead of sending SIGHUP. A signal sent
+with `docker kill` can leave the relay down after a later failure, and an
+edited file may not reach a running container. The
+[Compose guide](../../deploy/README.md) has the steps.
 
 SIGHUP does not stop `wokd`, so closing the terminal it runs in leaves it
 running; stop it with SIGTERM or Ctrl-C. On Windows there is no SIGHUP, and
@@ -151,6 +207,8 @@ a change of members takes a restart.
   holds signed grants, their exact receipts and replay watermarks. Back up
   both together. `wokd remove` removes content, not authority; revoke a grant
   with its signed terminal or remove its keeper.
+- `wokd status` gives counts, the names of settings and why a reload was
+  refused, never a key.
 
 ## Removing content
 

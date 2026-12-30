@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+The store stays on schema 6, and `wokd.toml` has no new settings, so going
+back to 0.12.0 needs no change to the file.
+
+- `wokd status` shows what a running relay is doing: its version, members,
+  connections, store and disk, and whether the last reload was applied or
+  refused, and why. For this the relay makes a socket, `wokd.sock`, in its data
+  directory, which only the user it runs as can open. Unix-like systems only.
+- `wokd check` says whether a configuration file is valid without starting a
+  relay, and `wokd --version` prints the version.
+- The Compose guide now says how to change the members, which takes a restart
+  of the container. If you have sent a containerised relay SIGHUP with
+  `docker kill` or `docker compose kill`, restart it once. Until then Docker
+  leaves it down if it fails.
+- Rust code that calls `wokd::run` or `wokd::serve` must send each reload as
+  `Ok(config)`. An `Err` is the reason a file could not be used, for the log
+  and `wokd status`.
+
 ## 0.12.0 - 2026-12-30
 
 The store stays on schema 6. To go back to 0.11.0, take `max_member_bytes`
