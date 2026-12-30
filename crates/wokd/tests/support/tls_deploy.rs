@@ -52,13 +52,7 @@ impl Stack {
             include_str!("../../../../deploy/nginx.conf"),
         )
         .unwrap();
-        let config = config_text(
-            Path::new("/data"),
-            &[keeper],
-            url,
-            "listen = \"0.0.0.0:7447\"\nsockets_per_address = 256\n",
-        );
-        std::fs::write(dir.join("wokd.toml"), config).unwrap();
+        self.configure(&[keeper], url);
         let ca = certificates(dir);
         let mut roots = RootCertStore::empty();
         roots.add(ca).unwrap();
@@ -70,6 +64,33 @@ impl Stack {
                 .with_root_certificates(roots)
                 .with_no_client_auth();
         Connector::Rustls(Arc::new(client))
+    }
+
+    /// Puts a new `wokd.toml` in place of any old one, as many editors do.
+    fn configure(&self, keepers: &[&Keys], url: &str) {
+        let config = config_text(
+            Path::new("/data"),
+            keepers,
+            url,
+            "listen = \"0.0.0.0:7447\"\nsockets_per_address = 256\n",
+        );
+        let new = self.dir.path().join("wokd.toml.new");
+        std::fs::write(&new, config).unwrap();
+        std::fs::rename(new, self.dir.path().join("wokd.toml")).unwrap();
+    }
+
+    /// Runs one line of the guide as an operator would type it.
+    fn type_line(&self, line: &str) -> Output {
+        Command::new("sh")
+            .current_dir(self.dir.path())
+            .env("WOK_IMAGE", &self.image)
+            .env("WOK_HTTPS_BIND", "127.0.0.1")
+            .env("WOK_HTTPS_PORT", self.port.to_string())
+            .env("COMPOSE_FILE", "compose.yaml")
+            .env("COMPOSE_PROJECT_NAME", &self.project)
+            .args(["-c", line])
+            .output()
+            .unwrap()
     }
 
     fn compose(&self, args: &[&str]) -> std::io::Result<Output> {
@@ -255,7 +276,10 @@ async fn packaged_relay_behind_tls() {
         authenticate(&mut outsider, &url, &Keys::generate()).await[2],
         false
     );
-    assert_eq!(query(&mut outsider, filter).await.unwrap_err()[0], "CLOSED");
+    assert_eq!(
+        query(&mut outsider, filter.clone()).await.unwrap_err()[0],
+        "CLOSED"
+    );
 
     // Keeper and refused socket plus two more hold all four proxy slots.
     let _third = open(&url, &connector).await.unwrap();
@@ -281,4 +305,50 @@ async fn packaged_relay_behind_tls() {
     })
     .await
     .expect("the relay passes its health check");
+
+    // The guide's own steps for a change of members, taken from its text.
+    let second = Keys::generate();
+    stack.configure(&[&keeper, &second], &url);
+    let steps: Vec<_> = include_str!("../../../../deploy/README.md")
+        .split("```sh\n")
+        .find(|block| block.contains(" wokd check "))
+        .and_then(|block| block.split("```").next())
+        .expect("the guide says how to change the members")
+        .lines()
+        .collect();
+    let [check, restart, status] = steps[..] else {
+        panic!("the guide's steps are check, restart, status: {steps:?}");
+    };
+    let answer = checked(stack.type_line(check), "check the new members");
+    let answer = String::from_utf8_lossy(&answer.stdout);
+    assert!(answer.contains("valid; members: 2"), "{answer}");
+    checked(stack.type_line(restart), "restart the relay");
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let answer = stack.type_line(status);
+            if answer.status.success() {
+                let answer = String::from_utf8_lossy(&answer.stdout).into_owned();
+                assert!(answer.lines().any(|line| line == "members: 2"), "{answer}");
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the restarted relay says how many members it has");
+    let mut socket = timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(socket) = open(&url, &connector).await {
+                break socket;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the proxy finds the restarted relay");
+    assert_eq!(authenticate(&mut socket, &url, &second).await[2], true);
+    assert_eq!(
+        query(&mut socket, filter).await.unwrap(),
+        [serde_json::to_value(&event).unwrap()]
+    );
 }
