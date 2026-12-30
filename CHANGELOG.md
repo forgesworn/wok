@@ -12,6 +12,7 @@
   `restricted:` as final may need restarting once the address is right.
 - `EventRelay::with_final_url_refusal`, off unless an application turns it
   on, gives those replies.
+- `scripts/check-roomd` compares against 0.13.0.
 
 ## 0.13.0 - 2026-12-30
 

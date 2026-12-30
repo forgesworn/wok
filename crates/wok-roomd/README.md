@@ -290,10 +290,10 @@ behind a proxy, a mobile network or a particular phone.
 ### Load, interruption and recovery
 
 `scripts/check-roomd` checks a Linux x86-64 candidate against two earlier
-releases, 0.12.0 for speed and 0.9.1 for the upgrade from schema 5, whose
+releases, 0.13.0 for speed and 0.9.1 for the upgrade from schema 5, whose
 archive and executable digests are pinned. On another platform set
 `WOK_PREVIOUS_ROOMD` and `WOK_SCHEMA_5_ROOMD` to the absolute paths of
-verified 0.12.0 and 0.9.1 binaries. The comparison alternates versions on
+verified 0.13.0 and 0.9.1 binaries. The comparison alternates versions on
 the same host, discards a warm-up and flags a median slowdown over 25%
 across five runs of 128 clients in four rooms. The timed interval runs from
 the first writes until all acknowledgements and expected deliveries arrive.
