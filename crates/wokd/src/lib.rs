@@ -746,9 +746,9 @@ pub async fn serve(
             }
         }
     });
-    // A client that names another URL in its AUTH is refused like any bad
-    // AUTH, and the reply does not say why. Say it here, in counts only:
-    // nothing a client sent reaches the log.
+    // A client that names another URL in its AUTH is told so, but it may be
+    // `url` that is wrong. Tell the operator too, in counts only: nothing a
+    // client sent reaches the log.
     let mismatches = tokio::spawn(async move {
         let mut log = MismatchLog::default();
         let mut tick = tokio::time::interval(MISMATCH_POLL);
