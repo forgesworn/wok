@@ -65,7 +65,7 @@ restart:
 - Many editors save a new file in place of the old one. The running container
   does not see the new file, so a member you removed would still be one.
 
-`wokd check` and `wokd status` are not in version 0.12.0 or earlier.
+`wokd check` and `wokd status` need version 0.13.0 or later.
 
 Reload Nginx after placing renewed certificate files in `tls/` using
 `docker compose exec proxy nginx -s reload`. To stop the stack and retain
