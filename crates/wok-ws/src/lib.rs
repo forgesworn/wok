@@ -3994,7 +3994,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let key = Keys::generate();
         let store = held_store(&tmp, true);
-        let routes = relay_over(Arc::clone(&store) as Arc<dyn EventStore>, &key, 100_000);
+        let relay = Arc::new(
+            EventRelay::new(
+                Arc::clone(&store) as Arc<dyn EventStore>,
+                Arc::new(Owner(key.public_key())),
+            )
+            .with_frame_limit(100_000),
+        );
+        let routes = Door::new(Arc::clone(&relay));
         let _release_on_drop = ReleaseOnDrop(&store);
         let (public, task) = listen(&routes, Visibility::Public).await;
         let mut socket = connect(&public, Some(&key)).await;
@@ -4010,12 +4017,20 @@ mod tests {
             send_frame(&mut socket, json!(["EVENT", e])).await;
         }
         entered(&store).await;
+        // Every write this relay has in flight while the store is held: those
+        // at the gate and those queued behind them.
+        let in_flight = || relay.writer_queued().0 + store.order.lock().unwrap().len();
+        wait_until("the connection to reach its in-flight cap", || {
+            in_flight() >= MAX_INFLIGHT_WRITES
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
-            PEAK_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst),
+            in_flight(),
             MAX_INFLIGHT_WRITES,
             "the cap was reached and not passed while the writer was held"
         );
+        assert!(PEAK_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) <= MAX_INFLIGHT_WRITES);
         release(&store);
         let mut answered = std::collections::BTreeSet::new();
         for _ in 0..total {
