@@ -24,8 +24,8 @@ fetch() {
     export "$4=$scratch/$name/wok-roomd"
 }
 if [[ -z "${WOK_PREVIOUS_ROOMD:-}" ]]; then
-    fetch 0.10.0 d0c52b1efd6c1059eca1d6bb00c123b58c412e6acfe69ae86e0b17f8728dbce2 \
-        2efb6cada63e19fc7cf3d4ee8d262691ac681961f48ed3109cb84fe5a6dde08e WOK_PREVIOUS_ROOMD
+    fetch 0.11.0 4dd2a41a58df3ed109612729c24c3752d2aa9281dc472069ff4a89a1c82d4cb5 \
+        c809e78ae9461d5ee6c26f882ebc6c007f818a9b76707d92500737e28890540e WOK_PREVIOUS_ROOMD
 fi
 if [[ -z "${WOK_SCHEMA_5_ROOMD:-}" ]]; then
     fetch 0.9.1 845675b20dc2da5d4b030e950b386a0f223f93bad7ab9dcf6cf1fe3c33a4f7f7 \
