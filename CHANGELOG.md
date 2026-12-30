@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.13.0 - 2026-12-30
 
 The store stays on schema 6, and `wokd.toml` has no new settings, so going
-back to 0.12.0 needs no change to the file.
+back to 0.12.0 needs no change to the file. Coming from 0.9.x, read the
+0.10.0 notes below before upgrading.
 
 - `wokd status` shows what a running relay is doing: its version, members,
   connections, store and disk, and whether the last reload was applied or
@@ -18,6 +19,7 @@ back to 0.12.0 needs no change to the file.
 - Rust code that calls `wokd::run` or `wokd::serve` must send each reload as
   `Ok(config)`. An `Err` is the reason a file could not be used, for the log
   and `wokd status`.
+- `scripts/check-roomd` compares against 0.12.0.
 
 ## 0.12.0 - 2026-12-30
 

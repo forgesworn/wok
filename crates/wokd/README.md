@@ -54,8 +54,8 @@ secret key as exposed.
 relay, and exits 0 if the file passes and 2 if it does not. It reads the file
 and nothing else, so it cannot tell you whether the data directory can be
 used, whether `listen` is free or whether `url` is the address clients reach.
-`wokd --version` prints the version. These two and `wokd status`, below, are
-not in version 0.12.0 or earlier.
+`wokd --version` prints the version. These two and `wokd status`, below, need
+version 0.13.0 or later.
 
 `wokd` serves plain `ws://`. For clients on other machines, put a TLS proxy
 in front and set `url` to the `wss://` address clients use; their AUTH must
@@ -72,8 +72,8 @@ Several groups means one instance each.
 The repository root also has a production Docker image definition. It builds
 only `wokd`, runs it as uid 10001 and keeps state in `/data`; it is not the
 benchmark image. CI publishes it for amd64 and arm64 as
-`ghcr.io/forgesworn/wok`: each release tag as its version (`0.12.0` for
-`v0.12.0`), the newest release as `latest`, and `main` as `main`. Pin a
+`ghcr.io/forgesworn/wok`: each release tag as its version (`0.13.0` for
+`v0.13.0`), the newest release as `latest`, and `main` as `main`. Pin a
 version: a newer build can upgrade the store, which an older one then refuses
 to open. The image's SQLite is built without the extensions `wokd` never uses
 (full-text search, R-tree, JSON and the like); the `Dockerfile` lists them.

@@ -28,6 +28,13 @@ mod container;
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// How long a test waits for what the relay or a client must do in the end:
+/// far longer than either needs, because a busy machine can stall for
+/// seconds. Keep it under 30 seconds. The relay looks again at each member's
+/// access that often, so a longer wait would pass a reload that left a
+/// removed member connected.
+const PATIENCE: Duration = Duration::from_secs(20);
+
 struct Running {
     url: String,
     config: Config,
@@ -132,9 +139,9 @@ fn config_text(dir: &Path, members: &[&Keys], url: &str, extra: &str) -> String 
 async fn until_closed(socket: &mut Socket) -> (Vec<Value>, Option<u16>) {
     let mut frames = Vec::new();
     loop {
-        match timeout(Duration::from_secs(5), socket.next())
+        match timeout(PATIENCE, socket.next())
             .await
-            .expect("the relay closes the socket within five seconds")
+            .expect("the relay closes the socket")
         {
             Some(Ok(Message::Text(text))) => frames.push(serde_json::from_str(&text).unwrap()),
             Some(Ok(Message::Close(frame))) => {
@@ -163,7 +170,7 @@ async fn http_get(url: &str, accept: &str) -> (u16, String, String) {
     );
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = Vec::new();
-    timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+    timeout(PATIENCE, stream.read_to_end(&mut response))
         .await
         .expect("the relay answers")
         .unwrap();
@@ -231,9 +238,9 @@ fn note(keys: &Keys, text: &str) -> Event {
 
 async fn receive(socket: &mut Socket) -> Value {
     loop {
-        let message = timeout(Duration::from_secs(5), socket.next())
+        let message = timeout(PATIENCE, socket.next())
             .await
-            .expect("a reply within five seconds")
+            .expect("the relay replies")
             .expect("the socket is open")
             .expect("a frame");
         if let Message::Text(text) = message {
@@ -281,7 +288,27 @@ async fn send(socket: &mut Socket, value: Value) {
 
 /// Connect and read the AUTH challenge.
 async fn connect(url: &str) -> (Socket, String) {
-    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    challenged(socket).await
+}
+
+/// [`connect`], once a relay that is still starting listens on `url`.
+async fn connect_once_listening(url: &str) -> (Socket, String) {
+    let socket = timeout(PATIENCE, async {
+        loop {
+            if let Ok((socket, _)) = tokio_tungstenite::connect_async(url).await {
+                return socket;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the relay never listened on {url}"));
+    challenged(socket).await
+}
+
+/// `socket`, just connected, and the AUTH challenge the relay sends on it.
+async fn challenged(mut socket: Socket) -> (Socket, String) {
     let challenge = receive(&mut socket).await;
     assert_eq!(challenge[0], "AUTH");
     (socket, challenge[1].as_str().unwrap().to_owned())
@@ -364,7 +391,7 @@ async fn a_member_publishes_and_reads_back_with_a_stock_client() {
     );
     let events = client
         .fetch_events(Filter::new().id(event.id))
-        .timeout(Duration::from_secs(5))
+        .timeout(PATIENCE)
         .await
         .expect("a member's fetch is answered");
     assert!(events.iter().any(|e| e.id == event.id));
@@ -389,7 +416,7 @@ async fn a_stock_client_with_a_refused_key_signs_once_and_its_publish_fails() {
     client.add_relay(url.as_str()).await.unwrap();
     client.connect().await;
     // The relay challenges on connect and the client answers it unasked.
-    timeout(Duration::from_secs(5), async {
+    timeout(PATIENCE, async {
         while auths.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -398,9 +425,9 @@ async fn a_stock_client_with_a_refused_key_signs_once_and_its_publish_fails() {
     .expect("the client answers the first challenge");
 
     let event = note(&bob, "let me in");
-    let output = timeout(Duration::from_secs(5), client.send_event(&event))
+    let output = timeout(PATIENCE, client.send_event(&event))
         .await
-        .expect("a refused key's publish ends within five seconds");
+        .expect("a refused key's publish ends");
     eprintln!("refused key's publish: {output:?}");
     let failure = match output {
         Ok(output) => {
@@ -467,7 +494,7 @@ async fn a_stock_client_naming_another_url_signs_once() {
         .build();
     client.add_relay(url.as_str()).await.unwrap();
     client.connect().await;
-    timeout(Duration::from_secs(5), async {
+    timeout(PATIENCE, async {
         while auths.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1002,16 +1029,9 @@ fn free_port() -> u16 {
 /// Authenticate as `keys` once the binary at `url` listens.
 #[cfg(unix)]
 async fn member_once_listening(url: &str, keys: &Keys) -> Socket {
-    for _ in 0..250 {
-        if let Ok((mut socket, _)) = tokio_tungstenite::connect_async(url).await {
-            let challenge = receive(&mut socket).await;
-            let challenge = challenge[1].as_str().unwrap().to_owned();
-            assert_eq!(auth(&mut socket, url, &challenge, keys).await[2], true);
-            return socket;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("wokd never listened on {url}");
+    let (mut socket, challenge) = connect_once_listening(url).await;
+    assert_eq!(auth(&mut socket, url, &challenge, keys).await[2], true);
+    socket
 }
 
 /// The binary itself: SIGHUP reloads the file, a bad file changes nothing,
@@ -1176,20 +1196,7 @@ fn shutdown_answers_and_closes_an_open_socket_before_run_returns() {
         .build()
         .unwrap();
     client.block_on(async {
-        let mut tries = 0;
-        let (mut socket, challenge) = loop {
-            match tokio_tungstenite::connect_async(&url).await {
-                Ok((mut socket, _)) => {
-                    let challenge = receive(&mut socket).await;
-                    break (socket, challenge[1].as_str().unwrap().to_owned());
-                }
-                Err(_) if tries < 100 => {
-                    tries += 1;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(error) => panic!("the server never listened: {error}"),
-            }
-        };
+        let (mut socket, challenge) = connect_once_listening(&url).await;
         assert_eq!(auth(&mut socket, &url, &challenge, &alice).await[2], true);
         let event = note(&alice, "in flight at shutdown");
         send(&mut socket, json!(["EVENT", event])).await;
