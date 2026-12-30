@@ -18,6 +18,7 @@ back to 0.12.0 needs no change to the file.
 - Rust code that calls `wokd::run` or `wokd::serve` must send each reload as
   `Ok(config)`. An `Err` is the reason a file could not be used, for the log
   and `wokd status`.
+- `scripts/check-roomd` compares against 0.12.0.
 
 ## 0.12.0 - 2026-12-30
 
