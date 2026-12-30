@@ -1,5 +1,7 @@
 //! `wokd --config <file>`: run a members-only Nostr relay. On SIGHUP it reads
 //! the file again and applies its members.
+//! `wokd check --config <file>`: whether the relay would take this file.
+//! `wokd status --config <file>`: what the running relay says about itself.
 //! `wokd remove --config <file> ...`: an operator's removal, with the relay
 //! stopped. See the crate documentation for both.
 //! `wokd probe --config <file>`: whether the relay accepts connections, for a
@@ -8,7 +10,7 @@
 //! copy in a new directory. See BACKUP.md.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -16,15 +18,19 @@ use nostr::event::EventId;
 use nostr::key::PublicKey;
 use nostr::nips::nip19::FromBech32;
 use wok_backup::Relay;
-use wokd::{Config, Target};
+use wokd::{Config, Members, Target};
 
 const USAGE: &str = "usage:
   wokd --config <file>
+  wokd check --config <file>
+  wokd status --config <file>
+  wokd status --data <data directory>
   wokd remove --config <file> --id <event id> [--id <event id> ...]
   wokd remove --config <file> --author <npub>
   wokd backup --config <file> --to <new directory>
   wokd restore --from <backup> --data <new directory>
-  wokd probe --config <file>";
+  wokd probe --config <file>
+  wokd --version";
 
 /// How long `wokd probe` waits for the relay to accept its connection.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,6 +48,12 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
+        Some("--version" | "-V") => {
+            println!("wokd {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Some("check") => check(&args[1..]),
+        Some("status") => status(&args[1..]),
         Some("remove") => remove(&args[1..]),
         Some("backup" | "restore") => recovery(&args),
         Some("probe") => probe(&args[1..]),
@@ -70,6 +82,68 @@ fn recovery(args: &[String]) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("wokd {op}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `wokd check --config <file>`: exit 0 if a relay would start or reload on
+/// this file as far as the file alone can tell, and 2 otherwise. It reads the
+/// file and nothing else, so it does not say whether the data directory can
+/// be used, whether `listen` is free or whether `url` leads here.
+fn check(args: &[String]) -> ExitCode {
+    let [flag, path] = args else {
+        return usage();
+    };
+    if flag != "--config" {
+        return usage();
+    }
+    match read_config(path) {
+        Ok(config) => {
+            // Each member once, as the running relay counts them.
+            let members = Members::new(config.members).count();
+            println!("{path}: valid; members: {members}");
+            ExitCode::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+/// `wokd status`: print what the running relay says about itself. Exit 0 if
+/// it answered, 1 if it did not, and 2 for a usage mistake or a file that
+/// does not give the data directory. Nothing else in the file has to be
+/// valid: it may be the one the relay has just refused.
+fn status(args: &[String]) -> ExitCode {
+    let [flag, path] = args else {
+        return usage();
+    };
+    let data_dir = match flag.as_str() {
+        "--data" => PathBuf::from(path),
+        "--config" => {
+            let text = match read(path) {
+                Ok(text) => text,
+                Err(code) => return code,
+            };
+            match Config::data_dir_in(&text) {
+                Ok(data_dir) => data_dir,
+                Err(error) => {
+                    eprintln!(
+                        "wokd: {path}: {error}; to ask a running relay all the same, use \
+                         `wokd status --data <data directory>`"
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        _ => return usage(),
+    };
+    match wokd::status::ask(&data_dir) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("wokd: {error}");
             ExitCode::FAILURE
         }
     }
@@ -123,12 +197,15 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-fn read_config(path: &str) -> Result<Config, ExitCode> {
-    let text = std::fs::read_to_string(path).map_err(|error| {
+fn read(path: &str) -> Result<String, ExitCode> {
+    std::fs::read_to_string(path).map_err(|error| {
         eprintln!("wokd: could not read {path}: {error}");
         ExitCode::from(2)
-    })?;
-    Config::from_toml(&text).map_err(|error| {
+    })
+}
+
+fn read_config(path: &str) -> Result<Config, ExitCode> {
+    Config::from_toml(&read(path)?).map_err(|error| {
         eprintln!("wokd: {path}: {error}");
         ExitCode::from(2)
     })
@@ -248,10 +325,10 @@ fn trim_allocator_periodically() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn trim_allocator_periodically() {}
 
-/// On each SIGHUP, read `path` again and hand the relay what it says. A file
-/// that cannot be read, or is not a valid configuration, changes nothing.
+/// On each SIGHUP, read `path` again and hand the relay what it says, or why
+/// it cannot be used.
 #[cfg(unix)]
-fn reload_on_hangup(path: String, reload: tokio::sync::mpsc::Sender<Config>) {
+fn reload_on_hangup(path: String, reload: tokio::sync::mpsc::Sender<Result<Config, String>>) {
     use tokio::signal::unix::{SignalKind, signal};
     let mut hangups = match signal(SignalKind::hangup()) {
         Ok(hangups) => hangups,
@@ -262,23 +339,14 @@ fn reload_on_hangup(path: String, reload: tokio::sync::mpsc::Sender<Config>) {
     };
     tokio::spawn(async move {
         while hangups.recv().await.is_some() {
-            let text = match std::fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(error) => {
-                    tracing::error!(
-                        "reload refused, nothing changed: could not read {path}: {error}"
-                    );
-                    continue;
-                }
-            };
-            match Config::from_toml(&text) {
-                Ok(next) => {
-                    if reload.send(next).await.is_err() {
-                        return;
-                    }
-                }
-                // No message repeats a value from the file.
-                Err(error) => tracing::error!("reload refused, nothing changed: {path}: {error}"),
+            // No message repeats a value from the file.
+            let next = std::fs::read_to_string(&path)
+                .map_err(|error| format!("could not read {path}: {error}"))
+                .and_then(|text| {
+                    Config::from_toml(&text).map_err(|error| format!("{path}: {error}"))
+                });
+            if reload.send(next).await.is_err() {
+                return;
             }
         }
     });

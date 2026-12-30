@@ -22,7 +22,8 @@ min_free_bytes = 268435456
 
 # The keepers: public keys (npub) only. Every keeper reads everything the
 # group stores and may sign room-scoped guest grants. SIGHUP applies a change
-# without a restart; every other setting takes one.
+# without a restart, except in a container: restart that instead, as
+# deploy/README.md explains. Every other setting takes a restart.
 members = [
   # "npub1...",
 ]

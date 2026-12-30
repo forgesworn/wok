@@ -11,17 +11,18 @@
 //! [`serve`] is handed a reloaded configuration (the binary reloads on
 //! SIGHUP). A removed key loses its open subscriptions and its connection;
 //! every other setting takes a restart. Several groups means one instance
-//! each.
+//! each. [`status`] is how an operator asks a running relay what it is doing.
 
 mod authority;
+pub mod status;
 
 use authority::RoomAuthority;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use axum::extract::ConnectInfo;
 use axum::http::{Extensions, StatusCode};
@@ -119,12 +120,12 @@ const MISMATCH_LOG_EVERY: Duration = Duration::from_secs(60);
 #[derive(Debug, Default)]
 struct MismatchLog {
     reported: u64,
-    last: Option<std::time::Instant>,
+    last: Option<Instant>,
 }
 
 impl MismatchLog {
     /// Given the relay's count so far, the attempts to warn about now, if any.
-    fn due(&mut self, count: u64, now: std::time::Instant) -> Option<u64> {
+    fn due(&mut self, count: u64, now: Instant) -> Option<u64> {
         if count <= self.reported {
             return None;
         }
@@ -201,6 +202,11 @@ impl Members {
             self.changes.send_modify(|generation| *generation += 1);
         }
         change
+    }
+
+    /// How many keys are in the group, each counted once.
+    pub fn count(&self) -> usize {
+        self.keys.read().expect("members").len()
     }
 }
 
@@ -359,27 +365,7 @@ pub enum ConfigError {
 impl Config {
     /// Parse and check a configuration file's text.
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
-        let file: File = toml::from_str(text).map_err(|error| {
-            let line = error
-                .span()
-                .map(|span| text[..span.start.min(text.len())].lines().count().max(1))
-                .unwrap_or(1);
-            // Field names only: a message about a value could repeat it.
-            let message = error.message();
-            let reason = if message.starts_with("unknown field")
-                || message.starts_with("missing field")
-                || message.starts_with("duplicate key")
-            {
-                message
-                    .split(", expected")
-                    .next()
-                    .unwrap_or(message)
-                    .to_owned()
-            } else {
-                "not valid TOML, or a value of the wrong type".to_owned()
-            };
-            ConfigError::Parse { line, reason }
-        })?;
+        let file: File = parse(text)?;
         let listen = file
             .listen
             .as_deref()
@@ -454,6 +440,17 @@ impl Config {
         })
     }
 
+    /// The data directory a configuration file names, whatever its other
+    /// settings are. A relay goes on running when it refuses a file, and it
+    /// can still be asked for its [`status`] while that file is in place.
+    pub fn data_dir_in(text: &str) -> Result<PathBuf, ConfigError> {
+        #[derive(Deserialize)]
+        struct DataDir {
+            data_dir: PathBuf,
+        }
+        parse::<DataDir>(text).map(|file| file.data_dir)
+    }
+
     /// The limits [`Self::max_member_bytes`] asks for. What is held back is a
     /// member's own allowance and an eighth of the store, so whatever one
     /// member signs and sends, the others are left that eighth.
@@ -474,6 +471,32 @@ impl Config {
             Semaphore::MAX_PERMITS
         }
     }
+}
+
+/// Read a configuration file's text as a `T`. An error names a field or says
+/// where to look, and never repeats a value.
+fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, ConfigError> {
+    toml::from_str(text).map_err(|error| {
+        let line = error
+            .span()
+            .map(|span| text[..span.start.min(text.len())].lines().count().max(1))
+            .unwrap_or(1);
+        // Field names only: a message about a value could repeat it.
+        let message = error.message();
+        let reason = if message.starts_with("unknown field")
+            || message.starts_with("missing field")
+            || message.starts_with("duplicate key")
+        {
+            message
+                .split(", expected")
+                .next()
+                .unwrap_or(message)
+                .to_owned()
+        } else {
+            "not valid TOML, or a value of the wrong type".to_owned()
+        };
+        ConfigError::Parse { line, reason }
+    })
 }
 
 /// Why the relay stopped other than by being asked to.
@@ -551,11 +574,11 @@ pub fn reload(running: &Config, members: &Members, next: Config) -> Reloaded {
     }
 }
 
-/// Bind `config.listen` and serve until `shutdown` completes, taking each
-/// configuration `reloads` delivers as a reload ([`reload`]).
+/// Bind `config.listen` and serve until `shutdown` completes, taking what
+/// `reloads` delivers as [`serve`] does.
 pub async fn run(
     config: Config,
-    reloads: mpsc::Receiver<Config>,
+    reloads: mpsc::Receiver<Result<Config, String>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), RunError> {
     let listen = config.listen;
@@ -572,14 +595,17 @@ pub async fn run(
     serve(config, listener, reloads, shutdown).await
 }
 
-/// Serve on `listener` until `shutdown` completes: open the store, sweep
-/// expired events every minute, apply each configuration `reloads` delivers
-/// ([`reload`]; a closed channel means no more reloads), and on shutdown
-/// close every socket and let the server drain.
+/// Serve on `listener` until `shutdown` completes: open the store, answer
+/// [`status::ask`], sweep expired events every minute, apply each
+/// configuration `reloads` delivers ([`reload`]; a closed channel means no
+/// more reloads), and on shutdown close every socket and let the server
+/// drain. An `Err` from `reloads` is why a file could not be used. It changes
+/// nothing, and goes to the log and the status as it is, so it must repeat no
+/// value from the file.
 pub async fn serve(
     config: Config,
     listener: TcpListener,
-    mut reloads: mpsc::Receiver<Config>,
+    mut reloads: mpsc::Receiver<Result<Config, String>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), RunError> {
     private_dir(&config.data_dir).map_err(RunError::DataDir)?;
@@ -644,6 +670,35 @@ pub async fn serve(
     .with_unauthenticated_replacement();
     let admission = Arc::new(PerAddress::new(config.address_limit()));
     let admitting = Arc::clone(&admission) as Arc<dyn Admission>;
+    let done_so_far = Arc::new(Mutex::new(status::Reloads::default()));
+    // Declared after the lock, so the socket is gone before the lock is free.
+    let _status = status::listen(
+        &config.data_dir,
+        status::Status {
+            started: Instant::now(),
+            max_connections: config.max_connections,
+            max_store_bytes: config.max_store_bytes,
+            min_free_bytes: config.min_free_bytes,
+            reloads: Arc::clone(&done_so_far),
+            counts: {
+                let (members, relay) = (Arc::clone(&members), Arc::clone(&relay));
+                let (places, limit) = (Arc::clone(door.connections()), config.max_connections);
+                Box::new(move || status::Counts {
+                    members: members.count(),
+                    connections: limit.saturating_sub(places.available_permits()),
+                    mismatches: relay.auth_relay_mismatches(),
+                })
+            },
+            space: {
+                let (store, dir) = (Arc::clone(relay.store()), config.data_dir.clone());
+                Arc::new(move || status::Space {
+                    used: store.logical_bytes().map_err(|error| error.to_string()),
+                    free: fs2::available_space(&dir).map_err(|error| error.to_string()),
+                })
+            },
+        },
+    );
+    tracing::info!(members = members.count(), "wokd serving its members");
     let app = if config.relay_information {
         door.sheltered_router_with_information(config.url, admitting)
     } else {
@@ -659,8 +714,20 @@ pub async fn serve(
     });
     let reloader = tokio::spawn(async move {
         while let Some(next) = reloads.recv().await {
+            // Recorded before it is logged, so whoever sees it in the log
+            // finds it in the status too.
+            let record = || done_so_far.lock().unwrap_or_else(PoisonError::into_inner);
+            let next = match next {
+                Ok(next) => next,
+                Err(reason) => {
+                    record().refused(&reason);
+                    tracing::error!("reload refused, nothing changed: {reason}");
+                    continue;
+                }
+            };
             // Counts and field names only: never a key.
             let done = reload(&running, &members, next);
+            record().applied(&done);
             if done.members.unchanged() {
                 tracing::info!(
                     members = done.members.members,
@@ -687,9 +754,7 @@ pub async fn serve(
         let mut tick = tokio::time::interval(MISMATCH_POLL);
         loop {
             tick.tick().await;
-            if let Some(attempts) =
-                log.due(relay.auth_relay_mismatches(), std::time::Instant::now())
-            {
+            if let Some(attempts) = log.due(relay.auth_relay_mismatches(), Instant::now()) {
                 tracing::warn!(
                     attempts,
                     "AUTH named a relay URL other than `url`; if these are your members' \
@@ -698,7 +763,6 @@ pub async fn serve(
             }
         }
     });
-    tracing::info!(members = config.members.len(), "wokd serving its members");
     let stopping = door.clone();
     // A reply is one small frame; do not let Nagle hold it back.
     let listener = listener.tap_io(|stream| {

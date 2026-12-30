@@ -31,7 +31,7 @@ type Socket =
 struct Running {
     url: String,
     config: Config,
-    reload: mpsc::Sender<Config>,
+    reload: mpsc::Sender<Result<Config, String>>,
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<(), RunError>>,
 }
@@ -43,7 +43,7 @@ impl Running {
         let text = config_text(&self.config.data_dir, members, &self.url, "");
         let next = Config::from_toml(&text).expect("a valid configuration");
         self.reload
-            .send(next)
+            .send(Ok(next))
             .await
             .expect("the relay takes reloads");
     }
@@ -1609,3 +1609,6 @@ mod tls_deploy;
 
 #[path = "support/backup.rs"]
 mod backup;
+
+#[path = "support/commands.rs"]
+mod commands;
