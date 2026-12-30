@@ -17,6 +17,7 @@ out of `wokd.toml` first: 0.11.0 refuses a setting it does not know.
   (`PreparedPut::set_author_ceiling` and `set_held_back`). `EventStoreError`
   has two new variants, `AuthorFull` and `HeldBack`, which a `match` that
   names every variant must add.
+- `scripts/check-roomd` compares against 0.11.0.
 
 ## 0.11.0 - 2026-12-29
 
