@@ -1918,6 +1918,10 @@ mod tests {
         store.released.notify_all();
     }
 
+    /// Opens the gate when a test ends, however it ends. The relay's last
+    /// handle waits for the writer thread, so a check that fails with a write
+    /// still at the gate would hang the test and hide the failure. Declare it
+    /// after the relay: locals are dropped last first.
     struct ReleaseOnDrop<'a>(&'a Held);
 
     impl Drop for ReleaseOnDrop<'_> {
@@ -1987,6 +1991,7 @@ mod tests {
         let key = Keys::generate();
         let store = held_store(&tmp, true);
         let routes = relay_over(Arc::clone(&store) as Arc<dyn EventStore>, &key, 6);
+        let _release_on_drop = ReleaseOnDrop(&store);
         let (public, task) = listen(&routes, Visibility::Public).await;
         let mut socket = connect(&public, Some(&key)).await;
         let events: Vec<Event> = (0..8)
@@ -3498,6 +3503,7 @@ mod tests {
             Arc::clone(&store) as Arc<dyn EventStore>,
             Arc::new(Owner(key.public_key())),
         )));
+        let _release_on_drop = ReleaseOnDrop(&store);
         let (public, task) = listen(&routes, Visibility::Public).await;
         let mut writer = connect(&public, Some(&key)).await;
         let mut reader = connect(&public, None).await;
@@ -3989,6 +3995,7 @@ mod tests {
         let key = Keys::generate();
         let store = held_store(&tmp, true);
         let routes = relay_over(Arc::clone(&store) as Arc<dyn EventStore>, &key, 100_000);
+        let _release_on_drop = ReleaseOnDrop(&store);
         let (public, task) = listen(&routes, Visibility::Public).await;
         let mut socket = connect(&public, Some(&key)).await;
         let total = MAX_INFLIGHT_WRITES * 3;
@@ -4379,6 +4386,7 @@ mod tests {
                 ..WriterLimits::default()
             }),
         );
+        let _release_on_drop = ReleaseOnDrop(&store);
         // One write sits in a batch at the gate for the whole test.
         let mut prime_session = keeper_session(&relay, &key);
         let mut prime = InFlight::new();
@@ -4447,6 +4455,7 @@ mod tests {
                 ..WriterLimits::default()
             }),
         );
+        let _release_on_drop = ReleaseOnDrop(&store);
         let routes = Door::new(Arc::clone(&relay));
         let (public, task) = listen(&routes, Visibility::Public).await;
         let mut socket = connect(&public, Some(&key)).await;
@@ -4481,6 +4490,7 @@ mod tests {
         let key = Keys::generate();
         let store = held_store(&tmp, true);
         let routes = relay_over(Arc::clone(&store) as Arc<dyn EventStore>, &key, 100_000);
+        let _release_on_drop = ReleaseOnDrop(&store);
         let (public, task) = listen(&routes, Visibility::Public).await;
         let mut socket = connect(&public, Some(&key)).await;
         let note = event(&key, 1, now(), "odd spelling", vec![]);
