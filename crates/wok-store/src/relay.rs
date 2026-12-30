@@ -199,7 +199,7 @@ pub struct InstallRequest<'a> {
     pub signature: SignatureCheck,
     pub now: u64,
     authenticated: &'a BTreeSet<PublicKey>,
-    access_refused: bool,
+    final_refusal: Option<&'static str>,
     access: &'a dyn KeeperAccess,
 }
 
@@ -226,7 +226,7 @@ impl InstallRequest<'_> {
 
     /// The door's refusal for a session without the authority to act.
     pub fn refusal(&self) -> &'static str {
-        refusal_for(self.authenticated, self.access_refused)
+        refusal_for(self.authenticated, self.final_refusal)
     }
 }
 
@@ -478,16 +478,19 @@ impl EventRelay {
     }
 
     /// Make an AUTH refused only because its one `relay` tag names another
-    /// relay ([`Self::auth_relay_mismatches`]) send no replacement challenge:
-    /// its kind, signature, time and challenge were good. A stock NIP-42
-    /// client signs every challenge it is sent, and would sign the next one
-    /// with the same URL at once, again and again until the frame allowance
-    /// closes the connection, and then reconnect and start over. The reply
-    /// is the same generic refusal, and the challenge it answered stays the
-    /// one to answer, so a client that names the right URL can still
-    /// authenticate on the same connection. Frames that need authority are
-    /// still answered `auth-required:`. An AUTH refused for anything else is
-    /// unchanged. Off by default.
+    /// relay ([`Self::auth_relay_mismatches`]) final for that URL: its kind,
+    /// signature, time and challenge were good. The refusal sends no
+    /// replacement challenge. A stock NIP-42 client signs every challenge it
+    /// is sent, and would sign the next one with the same URL at once, again
+    /// and again until the frame allowance closes the connection, and then
+    /// reconnect and start over. The reply says that the address was the
+    /// reason, without repeating either address. Until an AUTH as good as
+    /// that names this relay, every frame that needs authority is given the
+    /// same `restricted:` reason rather than `auth-required:`, which would
+    /// have such a client wait for a challenge that is not coming. The
+    /// challenge it answered stays the one to answer, so a client that names
+    /// the right URL can still authenticate on the same connection. An AUTH
+    /// refused for anything else is unchanged. Off by default.
     pub fn with_final_url_refusal(mut self) -> Self {
         self.final_url_refusal = true;
         self
@@ -586,7 +589,7 @@ impl EventRelay {
             authenticated_as_keeper: false,
             exact_route: false,
             depositor: None,
-            access_refused: false,
+            final_refusal: None,
             guest_snapshot: None,
             live_cache: None,
             authority: self.authority_changes(),
@@ -1104,9 +1107,10 @@ pub struct RelaySession {
     // A deposit-only key never enters the ordinary authentication set.
     // No read, publish, replica or keeper test can mistake it for a reader.
     depositor: Option<(PublicKey, InboxAccess)>,
-    /// An AUTH was refused for its key's access, under
-    /// [`EventRelay::with_final_access_refusal`].
-    access_refused: bool,
+    /// Why the last AUTH that was refused for good was, under
+    /// [`EventRelay::with_final_access_refusal`] or
+    /// [`EventRelay::with_final_url_refusal`].
+    final_refusal: Option<&'static str>,
     guest_snapshot: Option<Vec<GuestScope>>,
     /// Verdict for live delivery; see [`LiveAccessCache`].
     live_cache: Option<LiveAccessCache>,
@@ -1834,7 +1838,7 @@ impl RelaySession {
         Ok(Some(scopes).filter(|scopes| !scopes.is_empty()))
     }
     fn refusal(&self) -> &'static str {
-        refusal_for(&self.authenticated, self.access_refused)
+        refusal_for(&self.authenticated, self.final_refusal)
     }
     /// Used by the socket adapter before sending a private batch. Revocation
     /// invalidates existing subscriptions as well as new requests.
@@ -2181,11 +2185,15 @@ impl RelaySession {
                     // The same client would sign the next challenge with the
                     // same URL: send none, and keep this one to answer.
                     self.challenge = consumed_challenge;
-                    return vec![ok(id, false, BAD_AUTH)];
+                    self.final_refusal = Some(WRONG_URL);
+                    return vec![ok(id, false, WRONG_URL)];
                 }
             }
             return self.auth_failure(id, BAD_AUTH);
         }
+        // This AUTH is sound and names this relay, so an earlier refusal no
+        // longer applies. What its key may do is judged next.
+        self.final_refusal = None;
         if self
             .identity()
             .is_some_and(|authenticated| authenticated != event.pubkey)
@@ -2213,19 +2221,17 @@ impl RelaySession {
                 && access.expires_at > now
             {
                 self.depositor = Some((event.pubkey, access));
-                self.access_refused = false;
                 return vec![ok(id, true, "")];
             }
             if self.relay.final_access_refusal && self.authenticated.is_empty() {
                 // Nothing prompts a stock client to sign again, and the
                 // challenge it answered is still the one to answer.
                 self.challenge = consumed_challenge;
-                self.access_refused = true;
+                self.final_refusal = Some(NO_ACCESS);
                 return vec![ok(id, false, NO_ACCESS)];
             }
             return self.auth_failure(id, NO_ACCESS);
         }
-        self.access_refused = false;
         self.exact_route = exact_route;
         self.authenticated.insert(event.pubkey);
         self.authenticated_as_keeper = keeper;
@@ -2390,7 +2396,7 @@ impl RelaySession {
                 signature,
                 now,
                 authenticated: &self.authenticated,
-                access_refused: self.access_refused,
+                final_refusal: self.final_refusal,
                 access: self.relay.access.as_ref(),
             };
             if let Some(answer) = events.install(&request) {
@@ -2932,20 +2938,28 @@ impl LiveAccessCache {
     }
 }
 
-/// The refusal for a session without sheltered authority: one that has not
-/// authenticated is told to, one that has is told it no longer counts.
 /// The AUTH refusal for a key that is neither a keeper nor a guest.
 const NO_ACCESS: &str = "restricted: this key has no sheltered access";
 /// The AUTH refusal for a bad kind, signature, time, challenge or relay tag.
 const BAD_AUTH: &str = "invalid: authentication challenge, relay, time or signature";
+/// The AUTH refusal for one good but for the relay it names, under
+/// [`EventRelay::with_final_url_refusal`]. Either side may have the address
+/// wrong, so it blames neither, and it repeats neither address: anyone who
+/// connects can be sent it.
+const WRONG_URL: &str = "restricted: authentication was for a different relay address; \
+                         check the address with the operator";
 
-fn refusal_for(authenticated: &BTreeSet<PublicKey>, access_refused: bool) -> &'static str {
+/// The refusal for a session without sheltered authority: one that has not
+/// authenticated is told to, or why its AUTH was refused for good; one that
+/// has is told it no longer counts.
+fn refusal_for(
+    authenticated: &BTreeSet<PublicKey>,
+    final_refusal: Option<&'static str>,
+) -> &'static str {
     if !authenticated.is_empty() {
         "restricted: this identity no longer has sheltered access"
-    } else if access_refused {
-        NO_ACCESS
     } else {
-        "auth-required: authenticate for sheltered access"
+        final_refusal.unwrap_or("auth-required: authenticate for sheltered access")
     }
 }
 
@@ -3804,7 +3818,7 @@ mod tests {
     }
 
     #[test]
-    fn a_final_url_refusal_prompts_no_retry_and_the_answered_challenge_still_works() {
+    fn a_final_url_refusal_prompts_no_retry_and_answers_with_its_reason() {
         let tmp = TempDir::new().unwrap();
         let key = Keys::generate();
         let access = Arc::new(Access(RwLock::new([key.public_key()].into())));
@@ -3812,6 +3826,8 @@ mod tests {
             SqliteEventStore::open(&tmp.path().join("events.sqlite"), 10_000_000).unwrap(),
         );
         let relay = Arc::new(EventRelay::new(store, access).with_final_url_refusal());
+        const WRONG_URL: &str = "restricted: authentication was for a different relay address; \
+                                 check the address with the operator";
         let other = || vec!["relay".to_owned(), "wss://other.example/events".to_owned()];
         let challenge = |a: &RelaySession| vec!["challenge".to_owned(), a.challenge.clone()];
 
@@ -3821,21 +3837,37 @@ mod tests {
         let replies = send(&mut a, json!(["AUTH", wrong_url]));
         assert_eq!(replies.len(), 1, "no replacement challenge: {replies:?}");
         assert_eq!(replies[0][2], false);
-        assert_eq!(replies[0][3], BAD_AUTH);
+        assert_eq!(replies[0][3], WRONG_URL);
         assert_eq!(
             a.challenge, answered,
             "the answered challenge stays current"
         );
         assert_eq!(relay.auth_relay_mismatches(), 1);
-        // Frames that need authority still say how to get it.
-        let read = send(&mut a, json!(["REQ", "q", {}]));
+        // Told `auth-required:`, a stock client would wait to sign in again,
+        // with no challenge left for it to sign.
+        let later = event(&key, 1, NOW, "", &[]);
         assert_eq!(
-            read[0][2],
-            "auth-required: authenticate for sheltered access"
+            send(&mut a, json!(["EVENT", later])),
+            vec![json!(["OK", later.id.to_hex(), false, WRONG_URL])]
+        );
+        assert_eq!(
+            send(&mut a, json!(["REQ", "q", {"kinds": [1]}])),
+            vec![json!(["CLOSED", "q", WRONG_URL])]
+        );
+        assert_eq!(
+            send(&mut a, json!(["COUNT", "c", {"kinds": [1]}])),
+            vec![json!(["CLOSED", "c", WRONG_URL])]
+        );
+        assert_eq!(
+            send(&mut a, json!(["NEG-OPEN", "n", {"kinds": [1]}, "61"])),
+            vec![json!(["NEG-ERR", "n", WRONG_URL])]
         );
         // The same challenge, naming this relay, lets the key in.
-        let right_url = auth_event(&a, &key);
-        assert_eq!(send(&mut a, json!(["AUTH", right_url]))[0][2], true);
+        auth(&mut a, &key);
+        assert_eq!(
+            send(&mut a, json!(["REQ", "q", {"kinds": [1]}])),
+            vec![json!(["EOSE", "q"])]
+        );
 
         // Anything else wrong is refused as before, with a replacement.
         let mut b = session(&relay, Visibility::Sheltered);
@@ -3854,8 +3886,80 @@ mod tests {
         let mut tampered = event(&key, 22242, NOW, "", &[other(), challenge(&b)]);
         tampered.content = "tampered".into();
         let replies = send(&mut b, json!(["AUTH", tampered]));
+        assert_eq!(replies[0][3], BAD_AUTH);
         assert_eq!(replies[1], json!(["AUTH", b.challenge]));
         assert_eq!(relay.auth_relay_mismatches(), 1);
+        assert_eq!(
+            send(&mut b, json!(["REQ", "q", {"kinds": [1]}])),
+            vec![json!([
+                "CLOSED",
+                "q",
+                "auth-required: authenticate for sheltered access"
+            ])]
+        );
+    }
+
+    #[test]
+    fn a_refused_url_is_the_reason_only_until_an_auth_names_this_relay() {
+        let tmp = TempDir::new().unwrap();
+        let keeper = Keys::generate();
+        let stranger = Keys::generate();
+        let access = Arc::new(Access(RwLock::new([keeper.public_key()].into())));
+        let store = Arc::new(
+            SqliteEventStore::open(&tmp.path().join("events.sqlite"), 10_000_000).unwrap(),
+        );
+        let wrong_url = |a: &RelaySession| {
+            let tags = [
+                vec!["relay".into(), "wss://other.example/events".into()],
+                vec!["challenge".into(), a.challenge.clone()],
+            ];
+            json!(["AUTH", event(&keeper, 22242, NOW, "", &tags)])
+        };
+        let refused_read = |a: &mut RelaySession| {
+            let replies = send(a, json!(["REQ", "q", {"kinds": [1]}]));
+            assert_eq!(replies[0][0], "CLOSED", "{replies:?}");
+            replies[0][2].as_str().unwrap().to_owned()
+        };
+
+        // With both refusals final, a session answers with the last of them:
+        // a stranger who has the address right is not sent to check it.
+        let relay = Arc::new(
+            EventRelay::new(store.clone(), access.clone())
+                .with_final_access_refusal()
+                .with_final_url_refusal(),
+        );
+        let mut a = session(&relay, Visibility::Sheltered);
+        let answered = a.challenge.clone();
+        for _ in 0..2 {
+            let auth = wrong_url(&a);
+            assert_eq!(send(&mut a, auth).len(), 1);
+            assert_eq!(refused_read(&mut a), WRONG_URL);
+            let auth = json!(["AUTH", auth_event(&a, &stranger)]);
+            assert_eq!(send(&mut a, auth).len(), 1);
+            assert_eq!(refused_read(&mut a), NO_ACCESS);
+        }
+        assert_eq!(a.challenge, answered);
+        auth(&mut a, &keeper);
+        assert_eq!(
+            send(&mut a, json!(["REQ", "q", {"kinds": [1]}])),
+            vec![json!(["EOSE", "q"])]
+        );
+
+        // With only the URL's refusal final, that stranger is sent a new
+        // challenge, so the session asks for an AUTH again.
+        let relay = Arc::new(EventRelay::new(store, access).with_final_url_refusal());
+        let mut b = session(&relay, Visibility::Sheltered);
+        let auth = wrong_url(&b);
+        assert_eq!(send(&mut b, auth).len(), 1);
+        assert_eq!(refused_read(&mut b), WRONG_URL);
+        let auth = json!(["AUTH", auth_event(&b, &stranger)]);
+        let replies = send(&mut b, auth);
+        assert_eq!(replies[0][3], NO_ACCESS);
+        assert_eq!(replies[1], json!(["AUTH", b.challenge]));
+        assert_eq!(
+            refused_read(&mut b),
+            "auth-required: authenticate for sheltered access"
+        );
     }
 
     #[test]

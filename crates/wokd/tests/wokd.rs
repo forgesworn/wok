@@ -35,6 +35,11 @@ type Socket =
 /// removed member connected.
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// What a client is told, from its AUTH on, when it named an address other
+/// than `url`.
+const WRONG_ADDRESS: &str = "restricted: authentication was for a different relay address; \
+                             check the address with the operator";
+
 struct Running {
     url: String,
     config: Config,
@@ -459,11 +464,10 @@ async fn an_auth_naming_another_url_is_final_and_the_same_challenge_still_works(
     )
     .await;
     assert_eq!(refused[2], false, "{refused}");
-    assert_eq!(
-        refused[3],
-        "invalid: authentication challenge, relay, time or signature"
-    );
-    // Had a replacement challenge been sent, it would come before this OK.
+    assert_eq!(refused[3], WRONG_ADDRESS);
+    // Had a replacement challenge been sent, it would come before this.
+    let closed = query(&mut socket, json!({"kinds": [1]})).await.unwrap_err();
+    assert_eq!(closed, json!(["CLOSED", "q", WRONG_ADDRESS]));
     let accepted = auth(&mut socket, &server.url, &challenge, &alice).await;
     assert_eq!(accepted[0], "OK", "no replacement challenge: {accepted}");
     assert_eq!(accepted[2], true, "{accepted}");
@@ -472,7 +476,7 @@ async fn an_auth_naming_another_url_is_final_and_the_same_challenge_still_works(
 }
 
 #[tokio::test]
-async fn a_stock_client_naming_another_url_signs_once() {
+async fn a_stock_client_naming_another_url_signs_once_and_is_told_why_it_fails() {
     let tmp = TempDir::new().unwrap();
     let alice = Keys::generate();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -510,6 +514,21 @@ async fn a_stock_client_naming_another_url_signs_once() {
         signed, 1,
         "a client naming another URL is not prompted again"
     );
+    // Told `auth-required:`, this client would wait for a sign-in that never
+    // comes: a publish then failed with a timeout, and a read came back
+    // empty when its time was up, as if there were nothing to read.
+    let relay = client.relay(url.as_str()).await.unwrap().unwrap();
+    let event = note(&alice, "is anyone there?");
+    let sent = relay.send_event(&event).await.unwrap_err().to_string();
+    eprintln!("publish: {sent}");
+    assert!(sent.contains(WRONG_ADDRESS), "{sent}");
+    let read = relay
+        .fetch_events(Filter::new().kind(Kind::TextNote))
+        .timeout(PATIENCE)
+        .await;
+    eprintln!("read: {read:?}");
+    let read = read.unwrap_err().to_string();
+    assert!(read.contains(WRONG_ADDRESS), "{read}");
     client.shutdown().await;
     server.stop().await;
 }
@@ -1144,10 +1163,7 @@ fn an_auth_naming_another_url_is_logged_at_once_without_what_it_named() {
         )
         .await;
         assert_eq!(refused[2], false, "{refused}");
-        assert_eq!(
-            refused[3],
-            "invalid: authentication challenge, relay, time or signature"
-        );
+        assert_eq!(refused[3], WRONG_ADDRESS);
     });
     daemon.wait_for("AUTH named a relay URL other than `url`");
     let log = daemon.stop();

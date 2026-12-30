@@ -62,10 +62,18 @@ in front and set `url` to the `wss://` address clients use; their AUTH must
 name it, and its path must be `/events`. The proxy, its certificates and its
 logs are yours. A client that names another address (the one behind the
 proxy, or the host without its port) is refused and not challenged again,
-so its client does not keep signing, and `wokd` logs a warning
-that AUTH named a relay URL other than `url`, with a count and nothing the
-client sent. Anyone who can connect can cause that warning, so it points at
-`url` only when your members' clients are the ones failing.
+so its client does not keep signing. The reply to its AUTH, and to the reads
+and ordinary events it sends until it names the right address, is:
+
+```
+restricted: authentication was for a different relay address; check the address with the operator
+```
+
+`wokd` also logs a warning that AUTH named a relay URL other than `url`, with
+a count and nothing the client sent. Anyone who can connect can cause that
+warning, so it points at `url` only when your members' clients are the ones
+failing. A client that takes `restricted:` as final may need restarting once
+the address is right.
 
 Several groups means one instance each.
 
