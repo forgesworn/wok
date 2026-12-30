@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 - 2026-12-30
 
 The store stays on schema 6. To go back to 0.11.0, take `max_member_bytes`
-out of `wokd.toml` first: 0.11.0 refuses a setting it does not know.
+out of `wokd.toml` first: 0.11.0 refuses a setting it does not know. Coming
+from 0.9.x, read the 0.10.0 notes below before upgrading.
 
 - `wokd` can keep one member from filling the store: `max_member_bytes`, off
   unless set. It limits what each keeper and each guest's device has signed,

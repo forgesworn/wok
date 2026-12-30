@@ -8,8 +8,8 @@ dependencies to the same Wok tag, as Bothy does.
 
 ```toml
 [dependencies]
-wok-store = { git = "https://github.com/forgesworn/wok", tag = "v0.11.0" }
-wok-ws = { git = "https://github.com/forgesworn/wok", tag = "v0.11.0" }
+wok-store = { git = "https://github.com/forgesworn/wok", tag = "v0.12.0" }
+wok-ws = { git = "https://github.com/forgesworn/wok", tag = "v0.12.0" }
 ```
 
 ## Storage only
