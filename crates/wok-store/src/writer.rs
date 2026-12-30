@@ -701,6 +701,19 @@ mod tests {
         }
     }
 
+    /// Opens the gate when a test's checks end, however they end. Dropping the
+    /// writer waits for its thread, so a check that fails with a batch still at
+    /// the gate would hang the test and hide the failure. Where other threads
+    /// submit, declare it inside the `thread::scope` closure: the scope waits
+    /// for them before it unwinds any further, and they wait up to `LONG`.
+    struct ReleaseOnDrop<'a>(&'a Gate);
+
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
     struct Spy {
         inner: SqliteEventStore,
         gate: Gate,
@@ -807,6 +820,7 @@ mod tests {
         let events: Vec<Event> = (0..6).map(|n| note(&key, n)).collect();
         spy.gate.hold();
         std::thread::scope(|scope| {
+            let _release_on_drop = ReleaseOnDrop(&spy.gate);
             let spy = &spy;
             let writer = &writer;
             let mut handles = Vec::new();
@@ -866,6 +880,7 @@ mod tests {
         let key = Keys::generate();
         spy.gate.hold();
         let results: Vec<PutResult> = std::thread::scope(|scope| {
+            let _release_on_drop = ReleaseOnDrop(&spy.gate);
             let writer = &writer;
             let key = &key;
             let first = scope.spawn(move || writer.submit_blocking(put(&note(key, 0)), LONG));
@@ -873,7 +888,9 @@ mod tests {
             let rest: Vec<_> = (1..4)
                 .map(|n| scope.spawn(move || writer.submit_blocking(put(&note(key, n)), LONG)))
                 .collect();
+            let deadline = Instant::now() + Duration::from_secs(10);
             while writer.queued().0 < 3 {
+                assert!(Instant::now() < deadline, "the three never queued");
                 std::thread::sleep(Duration::from_millis(2));
             }
             spy.gate.release();
@@ -914,6 +931,7 @@ mod tests {
         let key = Keys::generate();
         spy.gate.hold();
         std::thread::scope(|scope| {
+            let _release_on_drop = ReleaseOnDrop(&spy.gate);
             let writer = &writer;
             let key = &key;
             let handles: Vec<_> = (0..40)
@@ -954,6 +972,7 @@ mod tests {
         let writer = spy.writer(limits);
         spy.gate.hold();
         std::thread::scope(|scope| {
+            let _release_on_drop = ReleaseOnDrop(&spy.gate);
             let writer = &writer;
             let key = &key;
             let handles: Vec<_> = (0..30)
@@ -986,6 +1005,7 @@ mod tests {
         let key = Keys::generate();
         spy.gate.hold();
         std::thread::scope(|scope| {
+            let _release_on_drop = ReleaseOnDrop(&spy.gate);
             let writer = &writer;
             let key = &key;
             let held = scope.spawn(move || writer.submit_blocking(put(&note(key, 0)), LONG));
@@ -1009,6 +1029,7 @@ mod tests {
         let writer = spy.writer(WriterLimits::default());
         let event = note(&Keys::generate(), 0);
         spy.gate.hold();
+        let _release_on_drop = ReleaseOnDrop(&spy.gate);
         let unknown = writer.submit_blocking(put(&event), Duration::from_millis(150));
         assert!(matches!(unknown, Err(EventStoreError::Io(_))));
         spy.gate.release();
@@ -1085,6 +1106,7 @@ mod tests {
     ) -> Vec<PutResult> {
         spy.gate.hold();
         std::thread::scope(|scope| {
+            let _release_on_drop = ReleaseOnDrop(&spy.gate);
             let first = scope.spawn(|| writer.submit_blocking(put(&events[0]), LONG));
             spy.wait_entered(1);
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -1278,6 +1300,7 @@ mod tests {
         let writer_ref = &writer;
         let events_ref = &events;
         let results: Vec<PutResult> = std::thread::scope(|scope| {
+            let _release_on_drop = ReleaseOnDrop(&spy.gate);
             let first = scope.spawn(move || writer_ref.submit_blocking(put(&events_ref[0]), LONG));
             spy.wait_entered(1);
             let flag = Arc::clone(&allowed);
@@ -1289,7 +1312,9 @@ mod tests {
                 let put = put(event);
                 handles.push(scope.spawn(move || writer_ref.submit_blocking(put, LONG)));
             }
+            let deadline = Instant::now() + Duration::from_secs(10);
             while writer.queued().0 < 3 {
+                assert!(Instant::now() < deadline, "the three never queued");
                 std::thread::sleep(Duration::from_millis(2));
             }
             // Revoked after it was queued, before its batch is applied.
@@ -1357,6 +1382,7 @@ mod tests {
         let writer_ref = &writer;
         let events_ref = &events;
         std::thread::scope(|scope| {
+            let _release_on_drop = ReleaseOnDrop(&spy.gate);
             let first = scope.spawn(move || writer_ref.submit_blocking(put(&events_ref[0]), LONG));
             spy.wait_entered(1);
             let queued = writer.reserve_blocking(put(&events[1]), deadline).unwrap();
