@@ -1,11 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.13.1 - 2026-12-30
+
+The store stays on schema 6, and `wokd.toml` has no new settings, so going
+back to 0.13.0 needs no change to the file. Coming from 0.12.0 or earlier,
+read the 0.13.0 notes below as well. Coming from 0.9.x, read the 0.10.0 notes
+before upgrading.
 
 - `wokd` says what is wrong to a client that authenticates for another
   address than `url`. It answers the AUTH, and that connection's later reads
-  and events, with `restricted: authentication was for a different relay
-  address; check the address with the operator`. They were answered
+  and ordinary events, with `restricted: authentication was for a different
+  relay address; check the address with the operator`. They were answered
   `invalid: authentication challenge, relay, time or signature` and then
   `auth-required: authenticate for sheltered access`, which left a client
   waiting for a challenge that was not coming. A client that takes
