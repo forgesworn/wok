@@ -293,11 +293,18 @@ behind a proxy, a mobile network or a particular phone.
 releases, 0.13.0 for speed and 0.9.1 for the upgrade from schema 5, whose
 archive and executable digests are pinned. On another platform set
 `WOK_PREVIOUS_ROOMD` and `WOK_SCHEMA_5_ROOMD` to the absolute paths of
-verified 0.13.0 and 0.9.1 binaries. The comparison alternates versions on
-the same host, discards a warm-up and flags a median slowdown over 25%
-across five runs of 128 clients in four rooms. The timed interval runs from
-the first writes until all acknowledgements and expected deliveries arrive.
-It excludes setup.
+verified 0.13.0 and 0.9.1 binaries. The comparison runs both versions in turn
+on the same host, with 128 clients in four rooms, and discards a warm-up.
+The timed interval runs from the first writes until all acknowledgements and
+expected deliveries arrive. It excludes setup.
+
+Each round asks whether the candidate took over 25% longer than the earlier
+release. The check stops once one answer leads by eight rounds. To pass, the
+candidate's fastest run must also be within 25% of the earlier release's.
+Noise on the host can hold up either version, so it mostly costs extra rounds.
+With no answer after 100 rounds the check fails and prints both versions'
+times. A slowdown that shows in only about half the rounds, or in fewer, can
+still pass.
 
 Separate 128- and 256-connection runs verify event ids and delivery order.
 The reconnect test drops a WebSocket, changes its simulated proxy address,
