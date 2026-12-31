@@ -1,6 +1,7 @@
 //! Qualification through the built binary. All connections are local, each
 //! with its own signed AUTH. The supervisor and clients live in this test.
 use super::*;
+use comparison::{Comparison, Verdict};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 pub(super) type Client =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -301,6 +302,15 @@ async fn multi_room_load() {
     }
 }
 
+/// Times both programs once, the second of them first in every other round.
+async fn measured_round(binaries: [&Path; 2], round: usize) -> [u128; 2] {
+    let mut micros = [0; 2];
+    for index in [round % 2, 1 - round % 2] {
+        micros[index] = measured_run(binaries[index], 128, 48).await;
+    }
+    micros
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the preceding release binary"]
 async fn previous_release_regression() {
@@ -312,29 +322,32 @@ async fn previous_release_regression() {
         previous.canonicalize().unwrap(),
         candidate.canonicalize().unwrap()
     );
-    let mut samples = [Vec::new(), Vec::new()];
-    for round in 0..6 {
-        for index in [round % 2, 1 - round % 2] {
-            let binary = if index == 0 {
-                previous.as_path()
-            } else {
-                candidate
-            };
-            let micros = measured_run(binary, 128, 48).await;
-            if round > 0 {
-                samples[index].push(micros);
-            }
+    let binaries = [previous.as_path(), candidate];
+    // The first round warms the machine up and does not count.
+    measured_round(binaries, 0).await;
+    let mut comparison = Comparison::default();
+    let mut round = 1;
+    let verdict = loop {
+        let [previous, candidate] = measured_round(binaries, round).await;
+        comparison.add(previous, candidate);
+        if let Some(verdict) = comparison.verdict() {
+            break verdict;
         }
-    }
-    for series in &mut samples {
-        series.sort_unstable();
-    }
-    eprintln!("previous_us={:?} candidate_us={:?}", samples[0], samples[1]);
-    // Keep some allowance for noisy CI runners. A miss needs investigation.
-    assert!(
-        samples[1][2] * 100 <= samples[0][2] * 125,
-        "median delivery time regressed by more than 25%"
+        round += 1;
+    };
+    eprintln!(
+        "previous_us={:?} candidate_us={:?}",
+        comparison.previous, comparison.candidate
     );
+    eprintln!("{verdict:?}: {comparison}");
+    match verdict {
+        Verdict::Within => {}
+        Verdict::Slower => panic!("delivery is slower than in the preceding release: {comparison}"),
+        Verdict::Unsettled => panic!(
+            "no answer, which is not a pass: {comparison}. If the preceding release's median is \
+             well above its fastest, the machine was too busy to tell. If not, look at the candidate."
+        ),
+    }
 }
 
 fn resident_kib(pid: u32) -> u64 {
@@ -602,6 +615,8 @@ async fn same_timestamp_burst_recovers_completely_with_page_and_next() {
     assert_eq!(recovered, expected);
 }
 
+#[path = "comparison.rs"]
+mod comparison;
 #[path = "live_backup.rs"]
 mod live_backup;
 
