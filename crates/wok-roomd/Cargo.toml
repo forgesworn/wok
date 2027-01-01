@@ -15,7 +15,7 @@ axum = { workspace = true }
 fs2 = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 # The room salt and each connection's NIP-42 challenge.
-getrandom = "0.3"
+getrandom = "0.4"
 hex = { workspace = true }
 negentropy = { workspace = true }
 nostr = { workspace = true }
